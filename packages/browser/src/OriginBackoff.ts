@@ -39,6 +39,14 @@ import { renderPhaseOf } from './util/renderPhase.js';
  *
  * The claim size follows the same share, so a worker that renders on fewer slots does not hold leases for
  * jobs it cannot start; they stay in the queue for a worker that can.
+ *
+ * A FAILED JOB HOLDS ITS SLOT AS LONG AS A HEALTHY ONE (`holdFor`). Slots bound the renders in flight, not
+ * the rate they start at, and a render the origin fails fast (a 503 at once, a refused connection) frees its
+ * slot in milliseconds instead of the seconds a healthy render takes. On slots alone, a worker cut to one slot
+ * against an origin failing every request at once would ask it far more often than at full concurrency when
+ * healthy. So a job with a failed navigation keeps its slot until it has taken as long as this worker's recent
+ * healthy jobs (a moving average), and the request rate falls with the share of slots, whatever the failure
+ * looks like. A slow navigation needs no hold: it already took long.
  */
 
 export type OriginVerdict = 'answered' | 'slow' | 'failed';
@@ -85,6 +93,11 @@ export function originVerdict(
 // A floor on the share kept, far under one slot of any real concurrency: `slots` rounds up to one anyway.
 const MIN_SHARE = 1 / 64;
 
+/** A failed job's hold before this worker has timed a healthy one, ms: the low end of a real page's render. */
+export const FAILED_JOB_HOLD_SEED_MS = 2000;
+// Weight of the newest healthy job in the moving average: about the last ten jobs.
+const HEALTHY_JOB_WEIGHT = 0.1;
+
 export class OriginBackoff {
 	/** The share of render slots (and of the claim size) in use: 1 is the configured concurrency. */
 	share = 1;
@@ -106,6 +119,27 @@ export class OriginBackoff {
 		else if (verdict === 'slow') this.slow++;
 		else this.answered++;
 	}
+
+	/**
+	 * A finished job: its wall time on its slot, ms, and what each of its variants said about the origin. Returns
+	 * how much longer the job must hold its slot, ms: 0 unless the origin failed one of its navigations, in which
+	 * case the job is held until it has taken as long as a healthy job (A FAILED JOB HOLDS ITS SLOT, above). An
+	 * all-answered job updates the healthy average.
+	 */
+	holdFor(jobMs: number, verdicts: Array<OriginVerdict | null>): number {
+		if (!settings.originBackoff.enabled || !Number.isFinite(jobMs)) return 0;
+		const counted = verdicts.filter((v) => v !== null);
+		if (counted.length > 0 && counted.every((v) => v === 'answered')) {
+			this.healthyJobMs =
+				this.healthyJobMs === null ? jobMs : this.healthyJobMs + HEALTHY_JOB_WEIGHT * (jobMs - this.healthyJobMs);
+			return 0;
+		}
+		if (!counted.includes('failed')) return 0;
+		return Math.max(0, Math.round((this.healthyJobMs ?? FAILED_JOB_HOLD_SEED_MS) - jobMs));
+	}
+
+	/** The moving average of this worker's healthy jobs, ms, or null before it has timed one. */
+	healthyJobMs: number | null = null;
 
 	/** True while this worker renders on fewer slots than configured. */
 	get backingOff(): boolean {

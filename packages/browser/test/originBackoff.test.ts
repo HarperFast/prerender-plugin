@@ -11,6 +11,7 @@ import {
 	resetOriginBackoff,
 	getOriginBackoff,
 	slowDocumentMs,
+	FAILED_JOB_HOLD_SEED_MS,
 } from '../dist/OriginBackoff.js';
 import { JobDocumentCache } from '../dist/documentReuse.js';
 import { markRenderPhase } from '../dist/util/renderPhase.js';
@@ -253,6 +254,8 @@ test('a worker whose navigations are failing starts fewer renders at once, then 
 	configure({ windowMs: 1000, minNavigations: 4 });
 	let now = 0;
 	const backoff = resetOriginBackoff(() => now);
+	// A healthy job here takes about 40 ms, so a failed one is held that long rather than the 2 s seed.
+	backoff.healthyJobMs = 40;
 	t.after(() => resetOriginBackoff());
 	// Every failed render logs an error and every cut a warning; the assertions are about slots.
 	t.mock.method(logger, 'error', () => {});
@@ -404,6 +407,161 @@ test('a worker whose documents come back slow renders on fewer slots, and fetche
 		assert.equal(Math.max(...peaks), 2);
 		assert.equal(prefetches, 0, 'no prefetch while backing off: the render fetches its own document, once');
 		assert.equal(stats().prefetchHeld, 8);
+	} finally {
+		await worker.destroy();
+	}
+});
+
+// ── a failed job holds its slot ──────────────────────────────────────────────────────────────────────
+
+test('a job the origin failed holds its slot as long as a healthy job takes; slow, unjudged and healthy ones do not', () => {
+	const { backoff } = clocked();
+	assert.equal(backoff.holdFor(40, ['failed']), FAILED_JOB_HOLD_SEED_MS - 40, 'before any healthy job: the seed');
+	assert.equal(backoff.holdFor(4000, ['answered', null]), 0, 'a healthy job is never held');
+	assert.equal(backoff.healthyJobMs, 4000, 'and the first sets the average');
+	backoff.holdFor(5000, ['answered']);
+	assert.equal(backoff.healthyJobMs, 4100, 'a moving average: about the last ten jobs');
+	assert.equal(backoff.holdFor(100, ['failed', 'failed']), 4000, 'held until it has taken as long');
+	assert.equal(backoff.holdFor(100, ['answered', 'failed']), 4000, 'one failed variant is enough');
+	assert.equal(backoff.holdFor(9000, ['failed']), 0, 'a failure that already took longer is not held');
+	assert.equal(backoff.holdFor(7000, ['slow', 'answered']), 0, 'a slow job already took long');
+	assert.equal(backoff.healthyJobMs, 4100, 'and does not move the healthy average');
+	assert.equal(backoff.holdFor(5, [null]), 0, 'a job that never reached the origin says nothing');
+	assert.equal(backoff.holdFor(Number.NaN, ['failed']), 0);
+
+	configure({ enabled: false });
+	assert.equal(clocked().backoff.holdFor(10, ['failed']), 0, 'off: never held');
+});
+
+test('against an origin failing at once, a worker asks it no more often than when healthy', async (t) => {
+	// A window long enough that no cut happens here: this is the hold alone, at full concurrency.
+	configure({ windowMs: 600_000 });
+	resetOriginBackoff();
+	t.after(() => resetOriginBackoff());
+	t.mock.method(logger, 'error', () => {});
+
+	const queue = http.createServer((req, res) => {
+		req.resume();
+		req.on('end', () => {
+			res.writeHead(204);
+			res.end();
+		});
+	});
+	await new Promise<void>((r) => queue.listen(0, '127.0.0.1', r));
+	t.after(() => new Promise<void>((r) => queue.close(() => r())));
+	const callbackOrigin = `http://127.0.0.1:${(queue.address() as AddressInfo).port}`;
+
+	let failing = false;
+	const starts: number[] = [];
+	const worker = new RenderWorker({
+		maxConcurrency: 2,
+		rps: 10_000,
+		renderer: (async (_page: unknown, job: RenderJob) => {
+			starts.push(Date.now());
+			if (failing) {
+				job.httpResponse = { statusCode: 503, headers: {} };
+				throw markRenderPhase(new Error('the origin answered 503'), 'navigation');
+			}
+			await sleep(60);
+			job.httpResponse = { statusCode: 200, headers: {} };
+			return '<html>ok</html>';
+		}) as never,
+	});
+	worker.browser = stubBrowser() as never;
+	const stats = () => (worker as unknown as { stats: { failedJobsHeld: number } }).stats;
+	const job = (n: number) =>
+		new RenderJob({
+			id: `https://www.example.com/p/${n}|desktop`,
+			url: `https://www.example.com/p/${n}`,
+			expiresAt: Date.now() + 600_000,
+			deviceType: 'desktop',
+			callbackOrigin,
+			isFromSitemap: false,
+		});
+
+	try {
+		const healthyStart = Date.now();
+		await worker.run(jobsOf(Array.from({ length: 10 }, (_, i) => job(i))));
+		await Promise.allSettled([...worker.inflight]);
+		const healthyMs = Date.now() - healthyStart;
+
+		failing = true;
+		starts.length = 0;
+		const failingStart = Date.now();
+		await worker.run(jobsOf(Array.from({ length: 10 }, (_, i) => job(100 + i))));
+		await Promise.allSettled([...worker.inflight]);
+		const failingMs = Date.now() - failingStart;
+
+		assert.equal(stats().failedJobsHeld, 10);
+		// Ten jobs on two slots: healthy, five rounds of ~60 ms. Failing at once, unheld, they would all be done
+		// in a few ms; held, they take about as long as the healthy ones did.
+		assert.ok(failingMs >= healthyMs * 0.7, `failing run ${failingMs} ms vs healthy ${healthyMs} ms`);
+	} finally {
+		await worker.destroy();
+	}
+});
+
+test('while backing off, a job whose first device the origin failed does not ask for the next; healthy, it does', async (t) => {
+	configure({ windowMs: 600_000 });
+	const backoff = resetOriginBackoff();
+	backoff.healthyJobMs = 1; // no hold here: this is about the variants
+	t.after(() => resetOriginBackoff());
+	t.mock.method(logger, 'error', () => {});
+
+	const posted: Array<{ variants: Array<{ deviceType: string }> }> = [];
+	const queue = http.createServer((req, res) => {
+		const chunks: Buffer[] = [];
+		req.on('data', (c) => chunks.push(c));
+		req.on('end', () => {
+			const body = Buffer.concat(chunks);
+			const metadataSize = parseInt(String(req.headers['x-metadata-size']));
+			posted.push(JSON.parse(body.subarray(0, metadataSize).toString('utf8')));
+			res.writeHead(204);
+			res.end();
+		});
+	});
+	await new Promise<void>((r) => queue.listen(0, '127.0.0.1', r));
+	t.after(() => new Promise<void>((r) => queue.close(() => r())));
+	const callbackOrigin = `http://127.0.0.1:${(queue.address() as AddressInfo).port}`;
+
+	const rendered: string[] = [];
+	const worker = new RenderWorker({
+		maxConcurrency: 1,
+		rps: 10_000,
+		renderer: (async (_page: unknown, job: RenderJob) => {
+			rendered.push(job.deviceType);
+			job.httpResponse = { statusCode: 503, headers: {} };
+			throw markRenderPhase(new Error('the origin answered 503'), 'navigation');
+		}) as never,
+	});
+	worker.browser = stubBrowser() as never;
+	const job = () =>
+		new RenderJob({
+			id: 'https://www.example.com/p/1',
+			url: 'https://www.example.com/p/1',
+			expiresAt: Date.now() + 600_000,
+			deviceType: 'desktop',
+			deviceTypes: ['desktop', 'mobile'],
+			callbackOrigin,
+			isFromSitemap: false,
+		});
+	const stats = () => (worker as unknown as { stats: { variantsSkippedOrigin: number } }).stats;
+
+	try {
+		await worker.render(job());
+		assert.deepEqual(rendered, ['desktop', 'mobile'], 'healthy: a failed document is a one-off, every device renders');
+
+		backoff.share = 0.5; // backing off
+		rendered.length = 0;
+		posted.length = 0;
+		await worker.render(job());
+		assert.deepEqual(rendered, ['desktop'], 'the origin is not asked again for mobile');
+		assert.equal(stats().variantsSkippedOrigin, 1);
+		assert.deepEqual(
+			posted[0].variants.map((v) => v.deviceType),
+			['desktop'],
+			'mobile is left out of the result, and the plugin fails it as not attempted'
+		);
 	} finally {
 		await worker.destroy();
 	}

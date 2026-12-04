@@ -74,22 +74,41 @@ Only `harper` is required; everything else has a default.
 
 Each worker judges its own navigations and backs off the origin by itself (`OriginBackoff.ts`). A
 navigation **failed** when `page.goto` threw (a navigation timeout, a refused or reset connection) or
-the document came back 408, 429 or 5xx; anything else the origin answered, a 404 or a redirect
-included, counts as **answered**.
+the document came back 408, 429 or 5xx. It was **slow** when the document took `slowMs` or longer:
+by default half of `navigation.navigationTimeoutMs`, or of `navigation.renderBudgetMs` when there is no
+navigation cap; `0` counts nothing as slow. The document's time is the prefetch's fetch when it came
+from one, else the navigation's time to headers. Anything else the origin answered, a 404 or a redirect
+included, counts as **answered**. A document replayed to another device is counted once, with the
+device it was fetched for.
 
 Once per `windowMs` (default 60 s), on the window just closed:
 
-- at least `minNavigations` (10) navigations and at least `failureShare` (0.5) of them failed: the
-  share of `concurrency` in use is **halved**, never below one slot;
+- at least `minNavigations` (10) navigations and at least `failureShare` (0.5) of them failed or slow:
+  the share of `concurrency` in use is **halved**, never below one slot;
 - fewer than `minNavigations` but still failing at that share: **held** (a worker down to one slot
   sees few navigations, and a thin failing sample is no reason to ramp up);
 - otherwise `recoverStep` (0.25) of the concurrency is **added back**; an empty window counts as
   healthy.
 
 The claim size (`jobClaimLimit`) follows the same share, so a worker on fewer slots holds no leases
-for jobs it cannot start. Each cut is logged as a warning and each step back as info, and the stats
-line carries `originBackoff` (`answered`, `failed`, `share`, `slots`). `originBackoff.enabled: false`
-turns it off.
+for jobs it cannot start.
+
+Three more rules keep the request **rate** down, not only the renders in flight:
+
+- **A job the origin failed holds its slot as long as a healthy job takes** (a moving average of this
+  worker's healthy jobs; 2 s before it has timed one). Otherwise a render the origin fails at once frees
+  its slot in milliseconds, and a worker cut to one slot could ask a fast-failing origin more often
+  than it does at full concurrency when healthy.
+- **While backing off, a job whose document the origin failed does not ask for its other devices.** A
+  failed document is never reused, so each would be one more request the origin will almost surely
+  fail; the plugin fails a device it asked for and did not get back. Healthy, every device renders.
+- **No document prefetch while backing off.** A prefetch that has not landed when its render starts is
+  aborted and the render fetches the document again; against a slow origin, most are late.
+
+Each cut is logged as a warning and each step back as info. The stats line carries `originBackoff`:
+`answered`, `slow`, `failed`, `share`, `slots`, `prefetchHeld`, `failedJobsHeld`, `failedJobHoldMs`,
+`healthyJobMs` and `variantsSkipped` (devices not asked for after the origin failed the URL while
+backing off, also counted in `throughput.variantsSkipped`). `originBackoff.enabled: false` turns all of it off.
 
 ## Queue protocol
 

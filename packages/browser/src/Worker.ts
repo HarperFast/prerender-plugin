@@ -3,7 +3,7 @@ import { LaunchOptions, Page, ProtocolError, TimeoutError } from 'puppeteer';
 import RenderJob from './RenderJob.js';
 import logger from './util/Logger.js';
 import { RenderQueueConsumer } from './RenderQueueConsumer.js';
-import { getOriginBackoff, originVerdict } from './OriginBackoff.js';
+import { getOriginBackoff, originVerdict, type OriginVerdict } from './OriginBackoff.js';
 import { setTimeout } from 'timers/promises';
 import { noop } from './util/noop.js';
 import { getResourceCache } from './ResourceCache.js';
@@ -144,6 +144,13 @@ export default class RenderWorker {
 			// backing off the origin: a late prefetch is aborted and fetched again (documentReuse.ts
 			// `replayFor`), and against a slow origin most prefetches are late.
 			prefetchHeld: 0,
+			// Jobs held on their slot after the origin failed them fast, and for how long in all, ms
+			// (OriginBackoff.ts `holdFor`): what keeps a fast-failing origin from being asked MORE often.
+			failedJobsHeld: 0,
+			failedJobHoldMs: 0,
+			// Device variants not attempted because the origin had just failed the same URL's document while
+			// this worker was backing off (also in `variantsSkipped`).
+			variantsSkippedOrigin: 0,
 			// Results posted — one per claimed JOB, whereas `completed` counts renders. With plugin >=
 			// 0.66.0 a job renders every device of one URL, so `completed / jobs` is the variants per job.
 			jobs: 0,
@@ -265,6 +272,9 @@ export default class RenderWorker {
 	private shuttingDown = false;
 
 	private consumerAbort = new AbortController();
+
+	// What each rendered variant said about the origin, read when its job ends (`render`, the failed-job hold).
+	private originVerdicts = new WeakMap<RenderJob, OriginVerdict | null>();
 
 	constructor(config: RenderWorkerConfig) {
 		this.browserLaunchOptions = config.browserLaunchOptions;
@@ -680,6 +690,10 @@ export default class RenderWorker {
 				slow: s.originSlow,
 				failed: s.originFailed,
 				prefetchHeld: s.prefetchHeld,
+				failedJobsHeld: s.failedJobsHeld,
+				variantsSkipped: s.variantsSkippedOrigin,
+				failedJobHoldMs: s.failedJobHoldMs,
+				healthyJobMs: getOriginBackoff().healthyJobMs === null ? null : Math.round(getOriginBackoff().healthyJobMs!),
 				share: getOriginBackoff().share,
 				slots: getOriginBackoff().slots(this.CONCURRENCY),
 			},
@@ -850,6 +864,7 @@ export default class RenderWorker {
 	 * result that never arrives costs the whole lease before anything retries.
 	 */
 	async render(job: RenderJob) {
+		const startedAt = Date.now();
 		const variants = job.variants();
 		const attempted: RenderJob[] = [];
 
@@ -900,6 +915,18 @@ export default class RenderWorker {
 		if (!posted) this.stats.resultPostFailures++;
 
 		this.reportDocumentCache(job, documentCache);
+
+		// A job the origin failed fast keeps its slot as long as a healthy job would have (OriginBackoff.ts,
+		// A FAILED JOB HOLDS ITS SLOT). Not past the start of a drain: the abort ends the hold at once.
+		const hold = getOriginBackoff().holdFor(
+			Date.now() - startedAt,
+			variants.map((variant) => this.originVerdicts.get(variant) ?? null)
+		);
+		if (hold > 0 && !this.shuttingDown) {
+			this.stats.failedJobsHeld++;
+			this.stats.failedJobHoldMs += hold;
+			await setTimeout(hold, undefined, { signal: this.consumerAbort.signal }).catch(noop);
+		}
 	}
 
 	/** The variant loop itself: every device in turn, stopping early rather than losing what rendered. */
@@ -911,6 +938,23 @@ export default class RenderWorker {
 	) {
 		for (const variant of variants) {
 			if (attempted.length > 0) {
+				// THE ORIGIN JUST FAILED THIS URL, AND THIS WORKER IS BACKING IT OFF: the next device would ask
+				// again for a document the origin failed a moment ago (a failed document is never reused), and
+				// would almost surely fail the same way. The plugin fails a device it asked for and did not get,
+				// exactly as if it had been rendered and failed, so nothing is lost but the second request.
+				// Only while backing off: on a healthy origin, one failed document is a one-off, and the next
+				// device is likely to render.
+				const previous = this.originVerdicts.get(attempted[attempted.length - 1]);
+				if (previous === 'failed' && getOriginBackoff().backingOff) {
+					const skipped = variants.length - attempted.length;
+					this.stats.variantsSkipped += skipped;
+					this.stats.variantsSkippedOrigin += skipped;
+					logger.debug(
+						{ id: job.id, skipped },
+						'the origin failed this URL while backing off: remaining device variants not attempted'
+					);
+					break;
+				}
 				const leaseLeft = job.expiresAt - Date.now();
 				if (leaseLeft < LEASE_MIN_REMAINING_MS || this.shuttingDown) {
 					const skipped = variants.length - attempted.length;
@@ -1094,6 +1138,7 @@ export default class RenderWorker {
 		if (!this.shuttingDown && page && originServedDocument(job)) {
 			const verdict = originVerdict(error, job.httpResponse?.statusCode, originDocumentMs(job));
 			getOriginBackoff().record(verdict);
+			this.originVerdicts.set(job, verdict);
 			if (verdict === 'failed') this.stats.originFailed++;
 			else if (verdict === 'slow') this.stats.originSlow++;
 			else if (verdict === 'answered') this.stats.originAnswered++;
