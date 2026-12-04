@@ -2356,6 +2356,24 @@ export const configSchema = group('Prerender plugin configuration.', {
 						'4-7 hours. Retries are spaced so one lands at this mark.',
 					{ unit: 'ms', min: MINUTE, max: 2147483647 }
 				),
+				standAsideShare: option(
+					0.5,
+					'A criterion that fails on this share of a page type’s recent renders is the TEMPLATE changing, ' +
+						'not a bad render: it is stood aside (renders failing only on it are stored and their history ' +
+						're-learned, an error is logged once, `stood_aside` counted) until its share falls under half ' +
+						'this. Without it, a redesign that renames markup one criterion names would hold every page of ' +
+						'the type for `acceptAfterMs`, at several renders apiece. The outage that motivated the gate ' +
+						'failed ~9% of renders. Breakage on the render fleet’s path alone that reaches every render ' +
+						'reads the same and is stored the same way, loudly; 0 never stands aside, which is the lever ' +
+						'for holding through a known outage.',
+					{ min: 0, max: 1 }
+				),
+				standAsideWindow: option(
+					200,
+					'How many of each page type’s most recent judged renders, per worker thread, `standAsideShare` ' +
+						'is a share of. Nothing is stood aside until the window is full.',
+					{ min: 10 }
+				),
 			}
 		),
 		suppression: group(

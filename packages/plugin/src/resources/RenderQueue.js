@@ -39,8 +39,10 @@ import {
 	describeReasons,
 	holdRetryWait,
 	judgeStore,
+	population,
 	readExpectation,
 	recordHold,
+	standAside,
 	storeGatePolicy,
 } from '../util/storeGate.js';
 
@@ -1059,9 +1061,33 @@ export class RenderQueue extends Resource {
 					judged.set(variant, { history, bytes, ...judgeStore(render, history, gate, judgedAt) });
 				})
 			);
-			for (const [variant, verdict] of judged) {
-				if (!verdict.reasons.length) continue;
+			// A criterion failing on most of a page type's recent renders is the template changing (see
+			// storeGate.js). Every judged device of this result is noted first and decided after, so the result
+			// that trips a criterion has both its devices judged against the same population.
+			for (const [variant, judgement] of judged) {
 				const contract = variant.readiness?.contract ?? null;
+				const names = judgement.reasons.map((reason) => reason.name);
+				for (const event of population.note(contract ?? '(none)', names, gate)) {
+					const where = `"${event.name}" on ${contract ?? 'pages no contract governs'}`;
+					const share = `${Math.round(event.share * 100)}% of the last ${event.window} renders on this thread`;
+					if (event.state === 'stood-aside') {
+						logger.error(
+							`[prerender] store gate standing aside ${where}: it failed on ${share}, which is the page ` +
+								`template changing rather than one bad render. Renders that fail only on it are stored and ` +
+								`their history re-learned until it falls under half that. If this is an outage on the render ` +
+								`path instead, set render.storeGate.standAsideShare to 0 to hold through it.`
+						);
+					} else {
+						logger.warn(`[prerender] store gate re-armed ${where}: it now fails on ${share}`);
+					}
+				}
+			}
+			for (const [variant, judgement] of judged) {
+				const contract = variant.readiness?.contract ?? null;
+				const verdict = standAside(judgement, population.standing(contract ?? '(none)'));
+				judged.set(variant, verdict);
+				if (verdict.stoodAside) metrics.renderStoreGate('stood_aside', contract, verdict.stoodAside[0].kind);
+				if (!verdict.reasons.length) continue;
 				const why = describeReasons(verdict.reasons);
 				if (verdict.accept) {
 					metrics.renderStoreGate('accepted', contract, verdict.reasons[0].kind);
@@ -1193,7 +1219,13 @@ export class RenderQueue extends Resource {
 						{ url: scheduleUrl, deviceType: variant.deviceType },
 						variant.readiness,
 						undefined,
-						verdict ? { preloaded: verdict.history, bytes: verdict.bytes ?? undefined, accepted: verdict.accept } : {}
+						verdict
+							? {
+									preloaded: verdict.history,
+									bytes: verdict.bytes ?? undefined,
+									accepted: verdict.accept || !!verdict.relearn,
+								}
+							: {}
 					);
 				}),
 				...stored.map((variant) => {

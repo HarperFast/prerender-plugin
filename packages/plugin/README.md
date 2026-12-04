@@ -1525,6 +1525,12 @@ what that page (URL + device) last stored:
 holds in a row over at least `acceptAfterMs` (12h), the next render that still fails is stored and the
 history re-learned from it.
 
+**A template change, not a bad render:** a criterion that fails on `standAsideShare` (50%) of a page
+type's last `standAsideWindow` (200) judged renders on a worker thread is stood aside. Renders that fail
+only on it are stored and their history re-learned. One error line names the contract and the
+criterion, `stood_aside` is counted, and it re-arms under 25%. A redesign therefore costs about one
+window of holds, not 12h per page. `standAsideShare: 0` holds through a known outage instead.
+
 **Rollout:** run `report` first and read `would_hold` against the fleet's normal day before switching
 to `hold`.
 

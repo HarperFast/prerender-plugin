@@ -27,6 +27,7 @@ const stores = {
 	renderExpectation: new Map(),
 };
 let warns = [];
+let errors = [];
 let analytics = [];
 
 const makeResourceBase = (rows) =>
@@ -70,7 +71,7 @@ const makeResourceBase = (rows) =>
 		}
 	};
 
-let RenderQueue, config, funnel, CacheKey, judgeStore, holdRetryWait;
+let RenderQueue, config, funnel, CacheKey, judgeStore, holdRetryWait, standAside, Population, population;
 const sabs = new Map();
 
 before(async () => {
@@ -85,7 +86,7 @@ before(async () => {
 		debug() {},
 		info() {},
 		warn: (msg) => warns.push(String(msg)),
-		error() {},
+		error: (msg) => errors.push(String(msg)),
 	};
 	globalThis.createBlob = (buf) => buf;
 	globalThis.databases = {
@@ -117,7 +118,7 @@ before(async () => {
 	({ config } = await import('../src/config.js'));
 	({ RenderQueue } = await import('../src/resources/RenderQueue.js'));
 	({ CacheKey } = await import('../src/util/cacheKey.js'));
-	({ judgeStore, holdRetryWait } = await import('../src/util/storeGate.js'));
+	({ judgeStore, holdRetryWait, standAside, Population, population } = await import('../src/util/storeGate.js'));
 	funnel = await import('../src/util/renderSchedule.js');
 });
 
@@ -125,9 +126,11 @@ const defaults = {};
 beforeEach(() => {
 	for (const rows of Object.values(stores)) rows.clear();
 	warns = [];
+	errors = [];
 	analytics = [];
 	funnel.resetRenderQueueState();
 	Object.assign(defaults, config.render.storeGate);
+	population.contracts.clear();
 });
 
 afterEach(() => {
@@ -144,7 +147,7 @@ const claim = () => {
 const outcomes = () => analytics.filter((a) => a[1] === 'render' && a[2] === 'outcome').map((a) => [a[3], a[4]]);
 const gateEmits = () =>
 	analytics
-		.filter((a) => a[1] === 'render_readiness' && ['held', 'would_hold', 'accepted'].includes(a[2]))
+		.filter((a) => a[1] === 'render_readiness' && ['held', 'would_hold', 'accepted', 'stood_aside'].includes(a[2]))
 		.map((a) => [a[2], a[3], a[4]]);
 
 const post = async (envelope, bodies = []) => {
@@ -401,4 +404,92 @@ test('off: the old path, with no size history written', async () => {
 	assert.notEqual(stores.prerenderedPage.get(pageKey('desktop')).content, 'old complete html');
 	assert.deepEqual(gateEmits(), []);
 	assert.equal(stores.renderExpectation.get(pageKey('desktop')).bytes, undefined);
+});
+
+// ───────────────────────────── a template change, not a bad render ─────────────────────────────
+
+const WINDOW = { standAsideShare: 0.5, standAsideWindow: 10 };
+
+test('a criterion failing on half a full window is stood aside, and re-arms under a quarter', () => {
+	const p = new Population();
+	for (let i = 0; i < 6; i++) p.note('product', [], WINDOW);
+	for (let i = 0; i < 4; i++) assert.deepEqual(p.note('product', ['carousel-items'], WINDOW), []);
+	assert.equal(p.standing('product').size, 0, '4 of 10 is a bad stretch, not the template');
+	const tripped = p.note('product', ['carousel-items'], WINDOW);
+	assert.deepEqual(
+		tripped.map((e) => [e.name, e.state]),
+		[['carousel-items', 'stood-aside']]
+	);
+	assert.ok(p.standing('product').has('carousel-items'));
+	assert.equal(p.standing('catalog').size, 0, 'per page type');
+	const events = [];
+	for (let i = 0; i < 10; i++) events.push(...p.note('product', [], WINDOW));
+	assert.deepEqual(
+		events.map((e) => [e.name, e.state]),
+		[['carousel-items', 're-armed']]
+	);
+	assert.equal(p.standing('product').size, 0);
+});
+
+test('nothing is stood aside before the window is full, nor when standAsideShare is 0', () => {
+	const p = new Population();
+	for (let i = 0; i < 9; i++) assert.deepEqual(p.note('product', ['images'], WINDOW), []);
+	const off = new Population();
+	for (let i = 0; i < 20; i++) off.note('product', ['images'], { ...WINDOW, standAsideShare: 0 });
+	assert.equal(off.standing('product').size, 0);
+});
+
+test('standing aside one criterion stores a render that failed only on it, and re-learns its history', () => {
+	const now = Date.now();
+	const judged = judgeStore(
+		{ learned: { 'carousel-items': 0, 'product-links': 290 } },
+		history({ counts: { 'carousel-items': 90, 'product-links': 300 } }),
+		policy(),
+		now
+	);
+	assert.equal(judged.hold, true);
+	const aside = standAside(judged, new Set(['carousel-items']));
+	assert.equal(aside.hold, false);
+	assert.equal(aside.relearn, true);
+	assert.deepEqual(
+		aside.stoodAside.map((r) => r.name),
+		['carousel-items']
+	);
+	const mixed = standAside(
+		judgeStore(
+			{ learned: { 'carousel-items': 0, 'product-links': 2 } },
+			history({ counts: { 'carousel-items': 90, 'product-links': 300 } }),
+			policy(),
+			now
+		),
+		new Set(['carousel-items'])
+	);
+	assert.equal(mixed.hold, true, 'a render that also lost its product links is still held');
+	assert.deepEqual(
+		mixed.reasons.map((r) => r.name),
+		['product-links']
+	);
+});
+
+test('a template change on every render of a page type: stored and re-learned, with one error line', async () => {
+	config.render.storeGate.mode = 'hold';
+	Object.assign(config.render.storeGate, WINDOW);
+	seed({ history: { counts: JSON.stringify({ ...HEALTHY, 'carousel-items': 90 }) } });
+	// Eight renders of the type before this one already lost the rails' items: a renamed class.
+	for (let i = 0; i < 8; i++) population.note('product', ['carousel-items'], config.render.storeGate);
+	await claim();
+	const renamed = { learned: { ...HEALTHY, 'carousel-items': 0 } };
+	await postVariants([rendered('desktop', renamed), rendered('mobile', renamed)]);
+
+	for (const device of DEVICES) {
+		assert.notEqual(stores.prerenderedPage.get(pageKey(device)).content, 'old complete html', `${device} stored`);
+		const row = stores.renderExpectation.get(pageKey(device));
+		assert.equal(JSON.parse(row.counts)['carousel-items'], 0, 're-learned: the next render compares to the new shape');
+	}
+	assert.equal(errors.filter((e) => /store gate standing aside "carousel-items" on product/.test(e)).length, 1);
+	assert.deepEqual(gateEmits(), [
+		['stood_aside', 'product', 'collapse'],
+		['stood_aside', 'product', 'collapse'],
+	]);
+	assert.deepEqual(outcomes(), [['rendered', 'stored']]);
 });

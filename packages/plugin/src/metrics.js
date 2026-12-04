@@ -506,7 +506,17 @@ export const METRICS = Object.freeze({
 		dimensions: {
 			path: {
 				name: 'series',
-				values: ['verdict', 'unmet', 'shortfall', 'rebaseline', 'satisfied_ms', 'held', 'would_hold', 'accepted'],
+				values: [
+					'verdict',
+					'unmet',
+					'shortfall',
+					'rebaseline',
+					'satisfied_ms',
+					'held',
+					'would_hold',
+					'accepted',
+					'stood_aside',
+				],
 				description:
 					'verdict = counter of how the contract ended, EXACTLY ONE PER GOVERNED DEVICE VARIANT — a ' +
 					'two-device job emits two — so shares read as fractions of rendered devices (`render.time_ms`), ' +
@@ -518,7 +528,9 @@ export const METRICS = Object.freeze({
 					'held / would_hold / accepted = counters from the store gate (render.storeGate, plugin v0.110.0), ' +
 					'one per device variant it judged: held = not stored, the stored page kept and the URL re-rendered ' +
 					'soon; would_hold = the same decision in report mode, stored anyway; accepted = a shape held over ' +
-					'acceptAfter renders and acceptAfterMs, stored as the page\u2019s new shape.',
+					'acceptAfter renders and acceptAfterMs, stored as the page\u2019s new shape; stood_aside = a render ' +
+					'stored (and its history re-learned) because the criterion it failed is failing on most of its page ' +
+					'type\u2019s recent renders: a template change, logged once at error when it trips.',
 			},
 			method: {
 				name: 'contract',
@@ -1154,7 +1166,7 @@ export const metrics = Object.freeze({
 	renderReadinessShortfall: (contract, observation) =>
 		server.recordAnalytics(true, 'render_readiness', 'shortfall', contract, observation),
 
-	/** The store gate's decision on one variant it judged: held | would_hold | accepted, and why. */
+	/** The store gate's decision on one variant it judged: held | would_hold | accepted | stood_aside, and why. */
 	renderStoreGate: (decision, contract, reason) =>
 		server.recordAnalytics(true, 'render_readiness', decision, contract ?? null, reason),
 

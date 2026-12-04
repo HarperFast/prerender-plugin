@@ -60,6 +60,23 @@ export { readExpectation, recordHold } from './readinessExpectation.js';
  * from it. Both, because the expectation store's own rule (three shortfalls in a row) would accept a
  * broken page three lease-scale retries into an outage that lasts hours; the rollouts that motivated
  * this lasted 4-7 hours, and `acceptAfterMs` defaults to 12. Retries are spaced to land one at that mark.
+ *
+ * ## When a criterion fails on most renders of a page type: the template changed
+ *
+ * Per-page acceptance bounds a hold at about 12 hours, but a template change reaches every page of a type
+ * at once, and holding each of them for 12 hours means ~6 renders apiece and their pages on the origin
+ * past their swr window: nothing refreshes, at several times the render cost. Some criteria name template
+ * markup (an observation's selector, a gated clause), and a redesign that renames it fails every render.
+ * A single bad render does not look like that; a template change does. So each worker thread keeps the
+ * last `standAsideWindow` judgements per contract, and a criterion that failed on `standAsideShare` (half)
+ * of them is STOOD ASIDE: renders that fail only on it are stored and their history re-learned, an error
+ * is logged once naming the contract, the criterion and the share, and `stood_aside` is counted per
+ * render. It re-arms once its share falls under half the threshold, which it does as histories re-learn.
+ * The outage that motivated the gate failed about 9% of renders; at half, it stays held.
+ *
+ * Population-wide breakage on the render fleet's path alone reads the same as a template change, and is
+ * stored the same way: the error line is how an operator tells them apart, and `standAsideShare: 0` (live,
+ * through the override layer) holds through it.
  */
 
 export const storeGatePolicy = () => config.render.storeGate;
@@ -103,6 +120,84 @@ export const judgeStore = ({ learned, bytes, unmet }, history, policy, now) => {
 	const accept = holds >= policy.acceptAfter && heldSince !== null && now - heldSince >= policy.acceptAfterMs;
 	return { hold: !accept, accept, reasons, holds, heldSince };
 };
+
+/**
+ * The judgement with the criteria a page type's population has stood aside taken out. Pure. When nothing
+ * else failed, the render stores and its history re-learns (`relearn`), so the expectation converges on
+ * the new template within one cadence; `stoodAside` names what was set aside, for the log and the count.
+ */
+export const standAside = (verdict, standing) => {
+	if (!verdict.reasons.length || !standing?.size) return verdict;
+	const stoodAside = verdict.reasons.filter((reason) => standing.has(reason.name));
+	if (!stoodAside.length) return verdict;
+	const reasons = verdict.reasons.filter((reason) => !standing.has(reason.name));
+	if (reasons.length) return { ...verdict, reasons, stoodAside };
+	return { ...verdict, reasons, stoodAside, hold: false, accept: false, relearn: true };
+};
+
+/**
+ * What a page type's recent renders failed on, per worker thread: the last `standAsideWindow` judgements of
+ * each contract, and which criteria are stood aside. `note` records one judgement and returns the criteria
+ * that tripped or re-armed with it. Nothing trips until the window is full.
+ */
+export class Population {
+	constructor() {
+		this.contracts = new Map();
+	}
+
+	note(contract, failedNames, { standAsideShare, standAsideWindow }) {
+		if (!(standAsideShare > 0)) {
+			this.contracts.clear();
+			return [];
+		}
+		const size = Math.max(1, Math.floor(standAsideWindow));
+		let state = this.contracts.get(contract);
+		if (!state || state.ring.length !== size) {
+			state = { ring: new Array(size).fill(null), next: 0, filled: 0, counts: new Map(), standing: new Set() };
+			this.contracts.set(contract, state);
+		}
+		const evicted = state.ring[state.next];
+		if (evicted) for (const name of evicted) this.#count(state, name, -1);
+		const names = [...new Set(failedNames)];
+		state.ring[state.next] = names.length ? names : null;
+		for (const name of names) this.#count(state, name, 1);
+		state.next = (state.next + 1) % size;
+		state.filled = Math.min(state.filled + 1, size);
+
+		const events = [];
+		if (state.filled < size) return events;
+		for (const [name, n] of state.counts) {
+			const share = n / size;
+			if (!state.standing.has(name) && share >= standAsideShare) {
+				state.standing.add(name);
+				events.push({ name, state: 'stood-aside', share, window: size });
+			}
+		}
+		for (const name of state.standing) {
+			const share = (state.counts.get(name) ?? 0) / size;
+			if (share < standAsideShare / 2) {
+				state.standing.delete(name);
+				events.push({ name, state: 're-armed', share, window: size });
+			}
+		}
+		return events;
+	}
+
+	standing(contract) {
+		return this.contracts.get(contract)?.standing ?? EMPTY;
+	}
+
+	#count(state, name, delta) {
+		const n = (state.counts.get(name) ?? 0) + delta;
+		if (n > 0) state.counts.set(name, n);
+		else state.counts.delete(name);
+	}
+}
+
+const EMPTY = new Set();
+
+/** This thread's population. Module state on purpose: it is a rate over this thread's recent results. */
+export const population = new Population();
 
 /**
  * How long until a held URL renders again. Doubling leases from the streak (2, 4, 8... leases), never
