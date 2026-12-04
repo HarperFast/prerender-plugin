@@ -78,8 +78,8 @@ the document came back 408, 429 or 5xx. It was **slow** when the document took `
 by default half of `navigation.navigationTimeoutMs`, or of `navigation.renderBudgetMs` when there is no
 navigation cap; `0` counts nothing as slow. The document's time is the prefetch's fetch when it came
 from one, else the navigation's time to headers. Anything else the origin answered, a 404 or a redirect
-included, counts as **answered**. A document replayed to another device is counted once, with the
-device it was fetched for.
+included, counts as **answered**. A device answered with another device's document carries that
+document's verdict.
 
 Once per `windowMs` (default 60 s), on the window just closed:
 

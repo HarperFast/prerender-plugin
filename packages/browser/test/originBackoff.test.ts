@@ -197,7 +197,7 @@ test('slow navigations count with failed ones: a window mostly slow halves the s
 	assert.equal(fresh.backoff.slots(8), 8, 'a slow tail is not an origin in distress');
 });
 
-test("the origin's document time: the prefetch's fetch, else the navigation's; a reused document is not counted again", () => {
+test("the origin's document time: the prefetch's fetch, else the navigation's; a reused document is not judged on its own", () => {
 	const job = (deviceType: string) =>
 		new RenderJob({
 			id: `https://www.example.com/p/1|${deviceType}`,
@@ -219,7 +219,7 @@ test("the origin's document time: the prefetch's fetch, else the navigation's; a
 	assert.equal(originServedDocument(desktop), true);
 
 	// The desktop document was prefetched in 7.2 s and replayed to both devices: the replay took 4 ms, the
-	// origin 7.2 s. Mobile reused it, so the origin served one document, counted once, with desktop.
+	// origin 7.2 s. Mobile reused it, so it carries desktop's verdict instead of judging a 3 ms replay.
 	const cache = new JobDocumentCache();
 	cache.prefetchMs = 7200;
 	cache.prefetchedBy.push('desktop', 'mobile');
@@ -562,6 +562,57 @@ test('while backing off, a job whose first device the origin failed does not ask
 			['desktop'],
 			'mobile is left out of the result, and the plugin fails it as not attempted'
 		);
+	} finally {
+		await worker.destroy();
+	}
+});
+
+test("a device answered with another device's document carries that document's verdict", async (t) => {
+	configure({ windowMs: 600_000, slowMs: 200 }, { documentReuse: { enabled: true } });
+	resetOriginBackoff();
+	t.after(() => resetOriginBackoff());
+	const queue = http.createServer((req, res) => {
+		req.resume();
+		req.on('end', () => {
+			res.writeHead(204);
+			res.end();
+		});
+	});
+	await new Promise<void>((r) => queue.listen(0, '127.0.0.1', r));
+	t.after(() => new Promise<void>((r) => queue.close(() => r())));
+	const callbackOrigin = `http://127.0.0.1:${(queue.address() as AddressInfo).port}`;
+
+	const worker = new RenderWorker({
+		maxConcurrency: 1,
+		rps: 10_000,
+		// Desktop fetches its document in 350 ms (slow at 200); mobile is answered with it, a 3 ms replay.
+		renderer: (async (_page: unknown, job: RenderJob) => {
+			if (job.deviceType === 'mobile') {
+				job.documentCache!.reusedBy.push('mobile');
+				job.latestAttempt!.timings = { navTtfb: 3 };
+			} else {
+				job.latestAttempt!.timings = { navTtfb: 350 };
+			}
+			job.httpResponse = { statusCode: 200, headers: {} };
+			return '<html>ok</html>';
+		}) as never,
+	});
+	worker.browser = stubBrowser() as never;
+	const stats = () => (worker as unknown as { stats: { originSlow: number; originAnswered: number } }).stats;
+	try {
+		await worker.render(
+			new RenderJob({
+				id: 'https://www.example.com/p/1',
+				url: 'https://www.example.com/p/1',
+				expiresAt: Date.now() + 600_000,
+				deviceType: 'desktop',
+				deviceTypes: ['desktop', 'mobile'],
+				callbackOrigin,
+				isFromSitemap: false,
+			})
+		);
+		assert.equal(stats().originSlow, 2, 'both devices count the slow document');
+		assert.equal(stats().originAnswered, 0, 'the replay is not judged as a fast answer');
 	} finally {
 		await worker.destroy();
 	}

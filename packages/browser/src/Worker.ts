@@ -50,10 +50,11 @@ type RenderWorkerConfig = {
 };
 
 /**
- * Whether the origin served this variant its document. Not when the document was another device's, replayed:
- * the origin was asked once for both, and that one answer is already counted with the variant it was fetched
- * for. Counting it again would weigh every document by the number of devices that reuse it, and a reused
- * document is always one the origin answered, so a slow one would count once as slow and once as answered.
+ * Whether the origin served this variant its own document. Not when it was answered with another device's,
+ * replayed: that variant carries the verdict of the document it replayed (`JobDocumentCache.documentVerdict`).
+ * Every variant is counted, as the stats line's `completed` counts them, so the windows hold the samples the
+ * thresholds were measured on; judged on its own, a replayed document's time is a few ms, and every slow
+ * document would count once as slow and once as answered.
  */
 export const originServedDocument = (job: RenderJob): boolean => !job.documentCache?.reusedBy.includes(job.deviceType);
 
@@ -1133,10 +1134,18 @@ export default class RenderWorker {
 		job.attemptEnded(error, content);
 
 		// What this navigation says about the origin. Not while shutting down: a render we tore down
-		// ourselves says nothing about the origin, and nor does one that never got a page, or one answered
-		// with another device's document (`originServedDocument`).
-		if (!this.shuttingDown && page && originServedDocument(job)) {
-			const verdict = originVerdict(error, job.httpResponse?.statusCode, originDocumentMs(job));
+		// ourselves says nothing about the origin, and nor does one that never got a page. A variant answered
+		// with another device's document carries that document's verdict (`originServedDocument`).
+		if (!this.shuttingDown && page) {
+			const cache = job.documentCache;
+			const own = originServedDocument(job);
+			const verdict =
+				!own && cache?.documentVerdict
+					? cache.documentVerdict
+					: originVerdict(error, job.httpResponse?.statusCode, own ? originDocumentMs(job) : undefined);
+			if (own && cache && !cache.documentVerdict && (verdict === 'answered' || verdict === 'slow')) {
+				cache.documentVerdict = verdict;
+			}
 			getOriginBackoff().record(verdict);
 			this.originVerdicts.set(job, verdict);
 			if (verdict === 'failed') this.stats.originFailed++;
