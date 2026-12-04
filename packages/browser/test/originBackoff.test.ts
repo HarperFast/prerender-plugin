@@ -2,10 +2,17 @@ import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import RenderWorker from '../dist/Worker.js';
+import RenderWorker, { originDocumentMs, originServedDocument } from '../dist/Worker.js';
 import RenderJob from '../dist/RenderJob.js';
 import { resolveSettings, settings } from '../dist/settings.js';
-import { OriginBackoff, originVerdict, resetOriginBackoff, getOriginBackoff } from '../dist/OriginBackoff.js';
+import {
+	OriginBackoff,
+	originVerdict,
+	resetOriginBackoff,
+	getOriginBackoff,
+	slowDocumentMs,
+} from '../dist/OriginBackoff.js';
+import { JobDocumentCache } from '../dist/documentReuse.js';
 import { markRenderPhase } from '../dist/util/renderPhase.js';
 import logger from '../dist/util/Logger.js';
 
@@ -18,8 +25,8 @@ import logger from '../dist/util/Logger.js';
 
 const WINDOW = 60_000;
 
-const configure = (originBackoff: Record<string, unknown> = {}) =>
-	resolveSettings({ harper: {}, originBackoff }, { requireHarper: false });
+const configure = (originBackoff: Record<string, unknown> = {}, config: Record<string, unknown> = {}) =>
+	resolveSettings({ harper: {}, originBackoff, config }, { requireHarper: false });
 
 beforeEach(() => configure());
 
@@ -30,8 +37,9 @@ const clocked = () => {
 	return { backoff, advance: (ms: number) => (now += ms) };
 };
 
-const navigations = (backoff: OriginBackoff, { answered = 0, failed = 0 }) => {
+const navigations = (backoff: OriginBackoff, { answered = 0, slow = 0, failed = 0 }) => {
 	for (let i = 0; i < answered; i++) backoff.record('answered');
+	for (let i = 0; i < slow; i++) backoff.record('slow');
 	for (let i = 0; i < failed; i++) backoff.record('failed');
 };
 
@@ -132,6 +140,7 @@ test('settings: defaults, overrides, and a value that would misbehave refused at
 		minNavigations: 10,
 		failureShare: 0.5,
 		recoverStep: 0.25,
+		slowMs: null,
 	});
 	configure({ failureShare: 0.8 });
 	assert.equal(settings.originBackoff.failureShare, 0.8);
@@ -140,6 +149,85 @@ test('settings: defaults, overrides, and a value that would misbehave refused at
 	assert.throws(() => configure({ recoverStep: 1.5 }), /recoverStep/);
 	assert.throws(() => configure({ windowMs: 10 }), /windowMs/);
 	assert.throws(() => configure({ minNavigations: 0 }), /minNavigations/);
+	assert.throws(() => configure({ slowMs: -1 }), /slowMs/);
+	assert.throws(() => configure({ slowMs: Number.NaN }), /slowMs/);
+});
+
+// ── slow documents ───────────────────────────────────────────────────────────────────────────────────
+
+test('a document that took slowMs or longer is slow; a distress status is still a failure, however fast', () => {
+	configure({ slowMs: 6000 });
+	assert.equal(originVerdict(undefined, 200, 6000), 'slow');
+	assert.equal(originVerdict(undefined, 200, 5999), 'answered');
+	assert.equal(originVerdict(undefined, 404, 9000), 'slow', 'a slow 404 is still a slow origin');
+	assert.equal(originVerdict(undefined, 503, 50), 'failed');
+	assert.equal(originVerdict(undefined, 200, undefined), 'answered', 'no document time: nothing to judge');
+	// A navigation timeout has no status and no document: a failure, as before.
+	const timeout = markRenderPhase(new Error('Navigation timeout of 12000 ms exceeded'), 'navigation');
+	assert.equal(originVerdict(timeout, undefined, 12_000), 'failed');
+
+	configure({ slowMs: 0 });
+	assert.equal(originVerdict(undefined, 200, 60_000), 'answered', 'slowMs 0: no navigation is slow');
+});
+
+test('slowMs defaults to half the longest wait for a document: the navigation cap, else the render budget', () => {
+	configure();
+	assert.equal(slowDocumentMs(), 10_000, 'no navigation cap: half the 20 s render budget');
+	configure({}, { navigation: { navigationTimeoutMs: 12_000 } });
+	assert.equal(slowDocumentMs(), 6000, 'a 12 s navigation cap: 6 s');
+	assert.equal(originVerdict(undefined, 200, 6500), 'slow');
+	configure({ slowMs: 8000 }, { navigation: { navigationTimeoutMs: 12_000 } });
+	assert.equal(slowDocumentMs(), 8000, 'set explicitly, it wins');
+});
+
+test('slow navigations count with failed ones: a window mostly slow halves the slots, a few slow ones do not', () => {
+	const { backoff, advance } = clocked();
+	navigations(backoff, { answered: 4, slow: 6 });
+	advance(WINDOW);
+	assert.equal(backoff.slots(8), 4, '6 slow of 10');
+
+	navigations(backoff, { answered: 5, slow: 3, failed: 2 });
+	advance(WINDOW);
+	assert.equal(backoff.slots(8), 2, 'slow and failed together: 5 of 10');
+
+	const fresh = clocked();
+	navigations(fresh.backoff, { answered: 70, slow: 30 });
+	fresh.advance(WINDOW);
+	assert.equal(fresh.backoff.slots(8), 8, 'a slow tail is not an origin in distress');
+});
+
+test("the origin's document time: the prefetch's fetch, else the navigation's; a reused document is not counted again", () => {
+	const job = (deviceType: string) =>
+		new RenderJob({
+			id: `https://www.example.com/p/1|${deviceType}`,
+			url: 'https://www.example.com/p/1',
+			expiresAt: Date.now() + 600_000,
+			deviceType,
+			callbackOrigin: 'http://127.0.0.1:1',
+			isFromSitemap: false,
+		});
+	const desktop = job('desktop');
+	desktop.attemptStarted();
+	desktop.latestAttempt!.timings = { navTtfb: 4 };
+	const mobile = job('mobile');
+	mobile.attemptStarted();
+	mobile.latestAttempt!.timings = { navTtfb: 3 };
+
+	// Nothing cached: the navigation fetched the document, and its time to headers is the origin's.
+	assert.equal(originDocumentMs(desktop), 4);
+	assert.equal(originServedDocument(desktop), true);
+
+	// The desktop document was prefetched in 7.2 s and replayed to both devices: the replay took 4 ms, the
+	// origin 7.2 s. Mobile reused it, so the origin served one document, counted once, with desktop.
+	const cache = new JobDocumentCache();
+	cache.prefetchMs = 7200;
+	cache.prefetchedBy.push('desktop', 'mobile');
+	cache.reusedBy.push('mobile');
+	desktop.documentCache = cache;
+	mobile.documentCache = cache;
+	assert.equal(originDocumentMs(desktop), 7200);
+	assert.equal(originServedDocument(desktop), true);
+	assert.equal(originServedDocument(mobile), false);
 });
 
 // ── a real worker run ────────────────────────────────────────────────────────────────────────────────
@@ -234,6 +322,88 @@ test('a worker whose navigations are failing starts fewer renders at once, then 
 		now += 1000;
 		assert.equal(backoff.slots(4), 2, 'ramping back, not snapping back');
 		assert.equal(getOriginBackoff(), backoff, 'the one the claim loop reads too');
+	} finally {
+		await worker.destroy();
+	}
+});
+
+test('a worker whose documents come back slow renders on fewer slots, and fetches each document once while it does', async (t) => {
+	// Prefetch on, slow at 200 ms, a 1 s window of at least 4 navigations.
+	configure(
+		{ windowMs: 1000, minNavigations: 4, slowMs: 200 },
+		{ documentReuse: { prefetch: { enabled: true, depth: 2 } } }
+	);
+	let now = 0;
+	const backoff = resetOriginBackoff(() => now);
+	t.after(() => resetOriginBackoff());
+	t.mock.method(logger, 'warn', () => {});
+
+	// The origin: every document request it gets, which here are the worker's prefetches (the stub renderer
+	// fetches nothing).
+	let prefetches = 0;
+	const origin = http.createServer((req, res) => {
+		prefetches++;
+		res.writeHead(200, { 'content-type': 'text/html' });
+		res.end(`<html>${req.url}</html>`);
+	});
+	await new Promise<void>((r) => origin.listen(0, '127.0.0.1', r));
+	t.after(() => new Promise<void>((r) => origin.close(() => r())));
+	const base = `http://127.0.0.1:${(origin.address() as AddressInfo).port}`;
+	const queue = http.createServer((req, res) => {
+		req.resume();
+		req.on('end', () => {
+			res.writeHead(204);
+			res.end();
+		});
+	});
+	await new Promise<void>((r) => queue.listen(0, '127.0.0.1', r));
+	t.after(() => new Promise<void>((r) => queue.close(() => r())));
+	const callbackOrigin = `http://127.0.0.1:${(queue.address() as AddressInfo).port}`;
+
+	let inFlight = 0;
+	const peaks: number[] = [];
+	const worker = new RenderWorker({
+		maxConcurrency: 4,
+		rps: 10_000,
+		// The document arrives 200, after 350 ms: what the renderer records as the navigation's time to headers.
+		renderer: (async (_page: unknown, job: RenderJob) => {
+			inFlight++;
+			peaks.push(inFlight);
+			await sleep(20);
+			inFlight--;
+			job.latestAttempt!.timings = { navTtfb: 350 };
+			job.httpResponse = { statusCode: 200, headers: {} };
+			return '<html>ok</html>';
+		}) as never,
+	});
+	worker.browser = stubBrowser() as never;
+	const stats = () => (worker as unknown as { stats: { prefetchHeld: number; originSlow: number } }).stats;
+	const job = (n: number) =>
+		new RenderJob({
+			id: `${base}/p/${n}|desktop`,
+			url: `${base}/p/${n}`,
+			expiresAt: Date.now() + 600_000,
+			deviceType: 'desktop',
+			callbackOrigin,
+			isFromSitemap: false,
+		});
+
+	try {
+		await worker.run(jobsOf(Array.from({ length: 8 }, (_, i) => job(i))));
+		await Promise.allSettled([...worker.inflight]);
+		assert.equal(Math.max(...peaks), 4, 'full concurrency until a window is judged');
+		assert.equal(stats().originSlow, 8);
+		assert.equal(prefetches, 8, 'every job prefetched its document while the origin was trusted');
+		now += 1000;
+		assert.equal(backoff.slots(4), 2, 'a window of slow documents halves the slots');
+
+		peaks.length = 0;
+		prefetches = 0;
+		await worker.run(jobsOf(Array.from({ length: 8 }, (_, i) => job(100 + i))));
+		await Promise.allSettled([...worker.inflight]);
+		assert.equal(Math.max(...peaks), 2);
+		assert.equal(prefetches, 0, 'no prefetch while backing off: the render fetches its own document, once');
+		assert.equal(stats().prefetchHeld, 8);
 	} finally {
 		await worker.destroy();
 	}

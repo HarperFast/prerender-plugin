@@ -49,6 +49,26 @@ type RenderWorkerConfig = {
 	browserLaunchOptions?: LaunchOptions;
 };
 
+/**
+ * Whether the origin served this variant its document. Not when the document was another device's, replayed:
+ * the origin was asked once for both, and that one answer is already counted with the variant it was fetched
+ * for. Counting it again would weigh every document by the number of devices that reuse it, and a reused
+ * document is always one the origin answered, so a slow one would count once as slow and once as answered.
+ */
+export const originServedDocument = (job: RenderJob): boolean => !job.documentCache?.reusedBy.includes(job.deviceType);
+
+/**
+ * How long the origin took to deliver this variant's document, ms (OriginBackoff.ts, WHY SLOW COUNTS): the
+ * prefetch's fetch when the document came from one, since the navigation's own time to headers is then a
+ * replay of a few ms, however long the origin took; otherwise the navigation fetched it, and its time to the
+ * document's headers is the origin's.
+ */
+export function originDocumentMs(job: RenderJob): number | undefined {
+	const cache = job.documentCache;
+	if (cache?.prefetchedBy.includes(job.deviceType)) return cache.prefetchMs ?? undefined;
+	return job.latestAttempt?.timings?.navTtfb;
+}
+
 export default class RenderWorker {
 	CONCURRENCY: number;
 	BROWSER_MAX_TOTAL_PAGES: number;
@@ -114,10 +134,16 @@ export default class RenderWorker {
 				other: 0,
 			},
 			expiredSkipped: 0,
-			// Navigations the origin answered / failed (OriginBackoff.ts): a failed one threw, or its document
-			// came back 408, 429 or 5xx. A render that never reached the origin is in neither.
+			// Navigations the origin answered / was slow on / failed (OriginBackoff.ts): a failed one threw, or its
+			// document came back 408, 429 or 5xx; a slow one's document took `originBackoff.slowMs` or longer. A
+			// render that never reached the origin is in none of them.
 			originAnswered: 0,
+			originSlow: 0,
 			originFailed: 0,
+			// Jobs that fetched their document in the render instead of ahead of it, because this worker was
+			// backing off the origin: a late prefetch is aborted and fetched again (documentReuse.ts
+			// `replayFor`), and against a slow origin most prefetches are late.
+			prefetchHeld: 0,
 			// Results posted — one per claimed JOB, whereas `completed` counts renders. With plugin >=
 			// 0.66.0 a job renders every device of one URL, so `completed / jobs` is the variants per job.
 			jobs: 0,
@@ -464,6 +490,14 @@ export default class RenderWorker {
 	private startPrefetch(job: RenderJob) {
 		const cache = this.documentCacheFor(job);
 		if (!cache || cache.prefetch) return;
+		// NO PREFETCH WHILE BACKING OFF THE ORIGIN. A prefetch that has not landed when its render starts is
+		// aborted and the render fetches the document again, so against a slow origin each late prefetch is
+		// a second request for the same document, sent to an origin already struggling. Healthy, about one
+		// job in ten has a late prefetch; slow, most do. The render fetches its own document instead, once.
+		if (getOriginBackoff().backingOff) {
+			this.stats.prefetchHeld++;
+			return;
+		}
 		const { timeoutMs } = settings.config.documentReuse.prefetch;
 		const ac = new AbortController();
 		cache.prefetchAbort = ac;
@@ -475,6 +509,7 @@ export default class RenderWorker {
 			.then((result) => {
 				if (result.doc) {
 					this.stats.prefetchFetchMs.push(result.ms);
+					cache.prefetchMs = result.ms;
 					if (!cache.entry) cache.entry = result.doc;
 					return result.doc;
 				}
@@ -642,7 +677,9 @@ export default class RenderWorker {
 			// `concurrency`). A share under 1 means the origin was failing most navigations (OriginBackoff.ts).
 			originBackoff: {
 				answered: s.originAnswered,
+				slow: s.originSlow,
 				failed: s.originFailed,
+				prefetchHeld: s.prefetchHeld,
 				share: getOriginBackoff().share,
 				slots: getOriginBackoff().slots(this.CONCURRENCY),
 			},
@@ -1052,11 +1089,13 @@ export default class RenderWorker {
 		job.attemptEnded(error, content);
 
 		// What this navigation says about the origin. Not while shutting down: a render we tore down
-		// ourselves says nothing about the origin, and nor does one that never got a page.
-		if (!this.shuttingDown && page) {
-			const verdict = originVerdict(error, job.httpResponse?.statusCode);
+		// ourselves says nothing about the origin, and nor does one that never got a page, or one answered
+		// with another device's document (`originServedDocument`).
+		if (!this.shuttingDown && page && originServedDocument(job)) {
+			const verdict = originVerdict(error, job.httpResponse?.statusCode, originDocumentMs(job));
 			getOriginBackoff().record(verdict);
 			if (verdict === 'failed') this.stats.originFailed++;
+			else if (verdict === 'slow') this.stats.originSlow++;
 			else if (verdict === 'answered') this.stats.originAnswered++;
 		}
 

@@ -89,6 +89,12 @@ export type BrowserOptions = {
 		failureShare?: number;
 		/** Share of the full concurrency added back per healthy window, 0 to 1 (default 0.25). */
 		recoverStep?: number;
+		/**
+		 * A navigation whose document took at least this long, ms, counts as slow, and slow ones count with the
+		 * failed ones. Default: half of `navigation.navigationTimeoutMs`, or of `navigation.renderBudgetMs` when
+		 * there is no navigation cap. 0 counts no navigation as slow.
+		 */
+		slowMs?: number;
 	};
 	/** Chrome launch flags (default: a hardened headless set). */
 	chromeArgs?: string[];
@@ -122,6 +128,8 @@ export type ResolvedOriginBackoff = {
 	minNavigations: number;
 	failureShare: number;
 	recoverStep: number;
+	/** Null: derived from the navigation timeouts when read (OriginBackoff.ts `slowDocumentMs`). */
+	slowMs: number | null;
 };
 
 export type ResolvedResourceCache = {
@@ -220,6 +228,12 @@ const resolveOriginBackoff = (
 	if (!(Number.isInteger(resolved.minNavigations) && resolved.minNavigations >= 1)) {
 		throw new Error(`originBackoff.minNavigations must be a positive integer, got ${resolved.minNavigations}`);
 	}
+	if (
+		resolved.slowMs !== null &&
+		!(typeof resolved.slowMs === 'number' && Number.isFinite(resolved.slowMs) && resolved.slowMs >= 0)
+	) {
+		throw new Error(`originBackoff.slowMs must be a number of ms, 0 or more, got ${String(resolved.slowMs)}`);
+	}
 	return resolved as ResolvedOriginBackoff;
 };
 
@@ -261,6 +275,7 @@ const defaults = (): Settings => ({
 		minNavigations: 10,
 		failureShare: 0.5,
 		recoverStep: 0.25,
+		slowMs: null,
 	},
 });
 
