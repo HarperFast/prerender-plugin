@@ -35,6 +35,14 @@ import {
 	releaseLease,
 	writeSchedule,
 } from '../util/renderSchedule.js';
+import {
+	describeReasons,
+	holdRetryWait,
+	judgeStore,
+	readExpectation,
+	recordHold,
+	storeGatePolicy,
+} from '../util/storeGate.js';
 
 // The `RenderSchedule` table is deliberately NOT destructured here. Every read, write and delete
 // of it goes through `util/renderSchedule.js`, which owns the write contract (`put` replaces the
@@ -1028,9 +1036,81 @@ export class RenderQueue extends Resource {
 					.join(', ')} render whose target was retired with it`
 			);
 		}
-		const stored = rendered.filter(
+		const candidates = rendered.filter(
 			(variant) => !!variant.content && !variant.discardContent && !(refiledTo && !variant.refiled) && !withheld
 		);
+		// THE STORE GATE (util/storeGate.js): a render that is not a complete page of its type does not replace
+		// the page already stored. Judged per device against that page's own history, read here once and handed
+		// to the expectation write below, so a stored render reads its history no more often than before. A
+		// refiled variant is not judged: it is stored under another URL's key, whose history is not this
+		// render's to compare against.
+		const gate = storeGatePolicy();
+		const judged = new Map();
+		if (gate.mode !== 'off') {
+			const judgedAt = Date.now();
+			await Promise.all(
+				candidates.map(async (variant) => {
+					if (variant.refiled) return;
+					const history = await readExpectation(
+						CacheKey.toCacheKey({ url: scheduleUrl, deviceType: variant.deviceType })
+					);
+					const bytes = decodedLengthOf(variant.content, variant.headers['content-encoding']);
+					const render = { learned: variant.readiness?.learned, bytes, unmet: variant.readiness?.unmet };
+					judged.set(variant, { history, bytes, ...judgeStore(render, history, gate, judgedAt) });
+				})
+			);
+			for (const [variant, verdict] of judged) {
+				if (!verdict.reasons.length) continue;
+				const contract = variant.readiness?.contract ?? null;
+				const why = describeReasons(verdict.reasons);
+				if (verdict.accept) {
+					metrics.renderStoreGate('accepted', contract, verdict.reasons[0].kind);
+					logger.warn(
+						`Prerender ${scheduleUrl} (${variant.deviceType}): storing a render the store gate held ` +
+							`${verdict.holds} times over ${Math.round((judgedAt - verdict.heldSince) / 3_600_000)}h (${why}) ` +
+							`— accepted as the page's new shape, and its history re-learned from it`
+					);
+				} else if (gate.mode === 'report') {
+					metrics.renderStoreGate('would_hold', contract, verdict.reasons[0].kind);
+					logger.warn(
+						`Prerender ${scheduleUrl} (${variant.deviceType}): store gate would hold this render (${why}) ` +
+							`— stored anyway, render.storeGate.mode is report`
+					);
+				} else {
+					metrics.renderStoreGate('held', contract, verdict.reasons[0].kind);
+				}
+			}
+		}
+		const heldVariants = gate.mode === 'hold' ? candidates.filter((variant) => judged.get(variant)?.hold) : [];
+		const stored = candidates.filter((variant) => !heldVariants.includes(variant));
+		// A held render is not stored and its page's counts are not learned from; the streak it extends is
+		// what acceptance reads. Recorded whether the URL then takes a failure lane or the hold lane.
+		const recordHolds = async () => {
+			const now = Date.now();
+			const streaks = heldVariants.map((variant) => {
+				const verdict = judged.get(variant);
+				return { variant, verdict, holds: verdict.holds + 1, heldSince: verdict.heldSince ?? now };
+			});
+			await Promise.all(
+				streaks.map(({ variant, verdict, holds, heldSince }) =>
+					recordHold({ url: scheduleUrl, deviceType: variant.deviceType }, variant.readiness, verdict.history, {
+						holds,
+						heldSince,
+					})
+				)
+			);
+			return streaks;
+		};
+		const logHolds = (streaks, wait) => {
+			for (const { variant, verdict, holds } of streaks) {
+				logger.warn(
+					`Prerender ${scheduleUrl} (${variant.deviceType}): not stored — ${describeReasons(verdict.reasons)}. ` +
+						`The stored page is kept` +
+						(wait === null ? '' : ` and the URL renders again in ${Math.round(wait / 60_000)}m`) +
+						` (held ${holds} time(s) in a row)`
+				);
+			}
+		};
 		// How big each page is as a crawler parses it (G4): one sample per device page stored, by the route
 		// of the key it is stored under.
 		for (const variant of stored) {
@@ -1085,7 +1165,11 @@ export class RenderQueue extends Resource {
 			// a shortfall rule that fires at 50%). Rides in the same concurrent set as the page writes and
 			// the probe claim: one node-local point read and one small write each, and like
 			// `recordPageClaim` it never rejects — a regression signal must not cost a render.
-			const observed = stored.filter((variant) => hasObservations(variant.readiness?.learned));
+			// With the store gate on, the history it read is handed over (`preloaded`), with the page's size for
+			// the next comparison; a page with a hold streak is written even without observations, to clear it.
+			const observed = stored.filter(
+				(variant) => hasObservations(variant.readiness?.learned) || judged.get(variant)?.history?.holds
+			);
 			[claimCheck] = await Promise.all([
 				recordPageClaim(scheduleUrl, claiming.structuredOffers, cachedAt, {
 					pageFacts: describing.pageFacts,
@@ -1103,9 +1187,15 @@ export class RenderQueue extends Resource {
 						stored.find((variant) => typeof variant.declaredCanonical === 'string')?.declaredCanonical,
 					cachedAt - renderSpanMs(stored)
 				).catch(() => {}),
-				...observed.map((variant) =>
-					recordReadinessExpectation({ url: scheduleUrl, deviceType: variant.deviceType }, variant.readiness)
-				),
+				...observed.map((variant) => {
+					const verdict = judged.get(variant);
+					return recordReadinessExpectation(
+						{ url: scheduleUrl, deviceType: variant.deviceType },
+						variant.readiness,
+						undefined,
+						verdict ? { preloaded: verdict.history, bytes: verdict.bytes ?? undefined, accepted: verdict.accept } : {}
+					);
+				}),
 				...stored.map((variant) => {
 					variant.headers['x-harper-rendered'] = '1';
 					return databases.page_cache.PrerenderedPage.put(variant.storeKey, {
@@ -1184,7 +1274,37 @@ export class RenderQueue extends Resource {
 			// no strike, no escalation — so a permanently-crashing render re-rendered once per
 			// `queue.jobLeaseTime` for the life of the target. Escalating returns 'slow', which releases
 			// the lease and files the row forward by its backoff.
+			if (heldVariants.length) logHolds(await recordHolds(), null);
 			if ((await this.retryAfterFailure(scheduleJob)) === 'fast') holdLease();
+			await retireRowIfConverted(job, held);
+			return;
+		}
+
+		// 4b. HELD: every device rendered, and the store gate kept at least one render from replacing its stored
+		// page (`render.storeGate`). Not a failure: no strike, which counts toward suppression and retirement.
+		// Not a success either: nothing below may reschedule the URL at its cadence or clear its change mark.
+		// It renders again soon (`holdRetryWait`), so a transient cause (a rollout skew, an API outage) is
+		// rendered past while the page already stored is still inside its swr window. A sibling device that
+		// passed the gate was stored above and is simply rendered again with it, as after a failed sibling.
+		if (heldVariants.length) {
+			const streaks = await recordHolds();
+			const lead = streaks.reduce((a, b) => (b.holds > a.holds ? b : a));
+			metrics.renderOutcome('held', lead.verdict.reasons[0].kind);
+			let wait = null;
+			if (renderTarget) {
+				if (scheduleJob.fold) {
+					wait = holdRetryWait(lead, interval, Date.now(), gate, config.queue.jobLeaseTime);
+					await writeSchedule(scheduleUrl, {
+						nextRenderTime: currentMinuteMs() + wait,
+						fromSitemap: !!renderTarget.sitemapUrl,
+						effectiveInterval: interval,
+						...marks,
+					});
+				}
+			} else if (!job.rowGone) {
+				await settleTargetless(job, targetless ?? { kind: 'one-off' });
+			}
+			logHolds(streaks, wait);
 			await retireRowIfConverted(job, held);
 			return;
 		}

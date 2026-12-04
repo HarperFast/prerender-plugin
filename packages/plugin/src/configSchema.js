@@ -2284,6 +2284,80 @@ export const configSchema = group('Prerender plugin configuration.', {
 				}),
 			}
 		),
+		storeGate: group(
+			'Never replace a stored page with a render that is not a complete page of its type. A render that ' +
+				'fails the gate is HELD: it is not stored, the page already stored stays where it is (servable ' +
+				'through `page.swrTtl`, as for any failed render), and the URL renders again soon, on a lease-scale ' +
+				'backoff rather than its cadence. A render is held when, against what this PAGE (URL + device) last ' +
+				'STORED, an observation collapsed (`collapseBelow`) or the page shrank to a fraction of its size ' +
+				'(`bytesCollapseBelow`), or when a readiness clause named in `clauses` was unmet in the DOM that was ' +
+				'serialized. The first two need no selector of their own: they compare the page with itself, so a ' +
+				'template change cannot rot them. A shape that persists is the page’s new shape: once ' +
+				'`acceptAfter` renders in a row have been held over at least `acceptAfterMs`, the next render that ' +
+				'still fails is stored and the history re-learned from it.\n\n' +
+				'Why it exists: a contract that never holds costs WALL, never content — the rot valve or the deadline ' +
+				'ends its wait and the fallback settle stores whatever is there. Measured on a customer deployment ' +
+				'during a front-end rollout whose script chunks failed to load on the render fleet’s path: about 9% ' +
+				'of product renders were stored with most islands un-hydrated (~96 KB against ~1.1 MB, 0 product ' +
+				'links) and served for a full cadence, while the expectation store logged every one as a shortfall ' +
+				'and kept nothing. A drop in product links below 10% of the page’s own history ran at ~200 a day ' +
+				'there in normal operation and at ~1,300 an hour during that rollout.',
+			{
+				mode: option(
+					'report',
+					'`off`: no gate. `report`: decide, store as before, and log each render the gate WOULD hold ' +
+						'(`store gate would hold`), so the hold rate can be read off the fleet before it acts. ' +
+						'`hold`: hold them.',
+					{ enum: ['off', 'report', 'hold'] }
+				),
+				collapseBelow: option(
+					0.1,
+					'An observation (`readiness.contracts[].observe`) counts as collapsed when it is under this ' +
+						'fraction of what the page last stored. Deliberately far below the expectation store’s own 50% ' +
+						'shortfall warning: between 10% and 50% are rails that came back shorter and image counts that ' +
+						'move with the page, which a warning should report and a gate should store. 0 disables.',
+					{ min: 0, max: 1 }
+				),
+				collapseMinExpected: option(
+					10,
+					'Only observations the page last stored at least this many of can collapse. A count of 1-3 ' +
+						'(rails, collection members) going to 0 is too often the page itself changing.',
+					{ min: 1 }
+				),
+				bytesCollapseBelow: option(
+					0.2,
+					'The page counts as collapsed when its decoded size is under this fraction of the last stored ' +
+						'render’s. It names nothing in the page, so no template change can rot it; like the history it rides ' +
+						'on, it applies to pages a readiness contract with `observe` clauses governs. Kept low because ' +
+						'size moves with the site: a fresh render measured 0.99-2.22x the size of the same page stored ' +
+						'8-21h earlier across a front-end build change, while the broken renders above were 0.08-0.17x. ' +
+						'0 disables.',
+					{ min: 0, max: 1 }
+				),
+				clauses: option(
+					[],
+					'Readiness clause names that must hold in the DOM that was serialized for a render to be stored ' +
+						'(the verdict is restated against it, so a clause the rot valve stood aside reads unmet here). ' +
+						'Name clauses that hold on every complete page of the type and that no starved render can fake, ' +
+						'such as islands having hydrated. Applies on a first render too: with no stored page the bot ' +
+						'gets the origin, which is the page as a browser would show it.',
+					{ itemType: 'string' }
+				),
+				acceptAfter: option(
+					3,
+					'Consecutive held renders after which a render that still fails is accepted as the page’s new ' +
+						'shape (with `acceptAfterMs`).',
+					{ min: 1 }
+				),
+				acceptAfterMs: option(
+					12 * HOUR,
+					'And the time since the first of them. A count alone would accept a broken page three ' +
+						'lease-scale retries into an outage that lasts hours; the rollouts that motivated this lasted ' +
+						'4-7 hours. Retries are spaced so one lands at this mark.',
+					{ unit: 'ms', min: MINUTE, max: 2147483647 }
+				),
+			}
+		),
 		suppression: group(
 			'What happens when a render proves a URL non-indexable (noindex, canonical mismatch, redirect ' +
 				'loop, HTTP error page). The target is not deleted — it is marked `state: suppressed` and ' +
