@@ -94,56 +94,121 @@ export const assess = (learned, stored, policy = DEFAULTS) => {
 };
 
 /**
+ * Read this page's history, parsed. `null` when there is none, and ALSO when it cannot be read: the
+ * store gate (util/storeGate.js) reads it before deciding whether to store, and a history it cannot
+ * read must never stop a render being stored. Never throws.
+ */
+export const readExpectation = async (cacheKey) => {
+	try {
+		return await readRow(cacheKey);
+	} catch (error) {
+		noteFailure(error, cacheKey);
+		return null;
+	}
+};
+
+const readRow = async (cacheKey) => {
+	const stored = await table().get({
+		id: cacheKey,
+		select: ['counts', 'consecutiveShortfalls', 'bytes', 'holds', 'heldSince'],
+	});
+	if (!stored) return null;
+	return {
+		counts: safeParse(stored.counts),
+		consecutiveShortfalls: stored.consecutiveShortfalls,
+		bytes: typeof stored.bytes === 'number' ? stored.bytes : null,
+		holds: typeof stored.holds === 'number' ? stored.holds : 0,
+		heldSince: typeof stored.heldSince === 'number' ? stored.heldSince : null,
+	};
+};
+
+/** The shortfall warning and its series, for a verdict from `assess`. */
+const reportShortfalls = (url, deviceType, readiness, verdict) => {
+	for (const shortfall of verdict.shortfalls) metrics.renderReadinessShortfall(readiness.contract, shortfall.name);
+	if (verdict.shortfalls.length) {
+		logger.warn(
+			`Prerender ${url} (${deviceType}): rendered fewer than this page last produced — ` +
+				verdict.shortfalls.map((s) => `${s.name} ${s.got} vs ${s.expected}`).join(', ')
+		);
+	}
+};
+
+/**
  * Record one render's readiness observations against this page's history. Never throws.
  *
  * `readiness` is the report the browser posted for this device's variant (`VariantMetadata.readiness`);
  * `learned` on it is the observation counts. Called once per stored variant, from the render-result
  * path, with the URL the job was scheduled under and the variant's device.
+ *
+ * With the store gate on, the result path has already read the row (`preloaded`: the parsed history,
+ * or null for none) and passes the page's decoded size (`bytes`), which the gate compares next time.
+ * `accepted` means the gate stored this render only because the shape it held persisted: the history
+ * is re-learned from it, whatever `assess` would have kept. Storing always clears the hold streak.
  */
-export const recordReadinessExpectation = async ({ url, deviceType }, readiness, policy = DEFAULTS) => {
+export const recordReadinessExpectation = async (
+	{ url, deviceType },
+	readiness,
+	policy = DEFAULTS,
+	{ preloaded, bytes, accepted = false } = {}
+) => {
 	const cacheKey = CacheKey.toCacheKey({ url, deviceType });
 	try {
 		const learned = readiness?.learned;
+		// Not preloaded: read here, and a read that fails abandons the write rather than replacing the
+		// history with a fresh row.
+		const parsed = preloaded !== undefined ? preloaded : await readRow(cacheKey);
 		// Nothing observed means nothing to compare and nothing to store — a contract with no
-		// `observe` clauses, or a renderer that predates the field.
-		if (!hasObservations(learned)) return;
-
-		const stored = await table().get({ id: cacheKey, select: ['counts', 'consecutiveShortfalls'] });
-		const parsed = stored
-			? { counts: safeParse(stored.counts), consecutiveShortfalls: stored.consecutiveShortfalls }
-			: null;
-		const verdict = assess(learned, parsed, policy);
-
-		for (const shortfall of verdict.shortfalls) metrics.renderReadinessShortfall(readiness.contract, shortfall.name);
-		if (verdict.rebaselined) metrics.renderReadinessRebaseline(readiness.contract);
-		if (verdict.shortfalls.length) {
-			logger.warn(
-				`Prerender ${url} (${deviceType}): rendered fewer than this page last produced — ` +
-					verdict.shortfalls.map((s) => `${s.name} ${s.got} vs ${s.expected}`).join(', ')
-			);
+		// `observe` clauses, or a renderer that predates the field. A hold streak a clause gate left
+		// on such a page is still cleared: it stored.
+		if (!hasObservations(learned)) {
+			if (parsed?.holds) await table().patch(cacheKey, { holds: 0, heldSince: null, updatedAt: new Date() });
+			return;
 		}
+
+		const verdict = accepted
+			? { shortfalls: [], rebaselined: true, next: { counts: learned, consecutive: 0 } }
+			: assess(learned, parsed, policy);
+
+		reportShortfalls(url, deviceType, readiness, verdict);
+		if (verdict.rebaselined) metrics.renderReadinessRebaseline(readiness.contract);
 
 		// Written on EVERY governed render, even when `assess` kept the old counts: the write is what
 		// refreshes the table's expiration, so a page still in rotation never has its history reclaimed.
 		const fields = {
 			counts: JSON.stringify(verdict.next.counts),
 			consecutiveShortfalls: verdict.next.consecutive,
+			...(typeof bytes === 'number' ? { bytes } : {}),
+			...(parsed?.holds ? { holds: 0, heldSince: null } : {}),
 			updatedAt: new Date(),
 		};
 		// patch cannot create and put would clobber nothing else here, but the read already happened
 		// for the comparison, so choosing costs nothing extra.
-		if (stored) await table().patch(cacheKey, fields);
+		if (parsed) await table().patch(cacheKey, fields);
 		else await table().put(cacheKey, { cacheKey, ...fields });
 	} catch (error) {
-		// Once, then every thousandth. If the table is missing on a node (a schema that did not load)
-		// this path fails on EVERY governed render — thousands an hour per node — and a warn per render
-		// is the flood, not the signal. The count says how long it has been going on.
-		if (recordFailures++ % FAILURE_WARN_EVERY === 0) {
-			logger.warn(
-				error,
-				`Prerender: could not record the readiness expectation for ${cacheKey} (${recordFailures} failure(s) on this node so far)`
-			);
+		noteFailure(error, cacheKey);
+	}
+};
+
+/**
+ * Record that the store gate held this page's render: one more in the streak, and when it began. The
+ * counts are NOT touched. Learning from a render that was not stored would ratchet the expectation
+ * down to the broken shape, and `assess`'s own rebaseline after three shortfalls would then let the
+ * fourth broken render through: acceptance is the gate's decision (`acceptAfter` over
+ * `acceptAfterMs`), not a count of warnings. The shortfall warning and series still fire, so the
+ * content-drop signal reads the same whether the gate holds or not. Never throws.
+ */
+export const recordHold = async ({ url, deviceType }, readiness, history, { holds, heldSince }) => {
+	const cacheKey = CacheKey.toCacheKey({ url, deviceType });
+	try {
+		if (readiness && hasObservations(readiness.learned)) {
+			reportShortfalls(url, deviceType, readiness, assess(readiness.learned, history));
 		}
+		const fields = { holds, heldSince, updatedAt: new Date() };
+		if (history) await table().patch(cacheKey, fields);
+		else await table().put(cacheKey, { cacheKey, counts: '{}', consecutiveShortfalls: 0, ...fields });
+	} catch (error) {
+		noteFailure(error, cacheKey);
 	}
 };
 
@@ -152,6 +217,18 @@ export const hasObservations = (learned) => !!learned && typeof learned === 'obj
 
 const FAILURE_WARN_EVERY = 1000;
 let recordFailures = 0;
+
+// Once, then every thousandth. If the table is missing on a node (a schema that did not load) this
+// path fails on EVERY governed render — thousands an hour per node — and a warn per render is the
+// flood, not the signal. The count says how long it has been going on.
+const noteFailure = (error, cacheKey) => {
+	if (recordFailures++ % FAILURE_WARN_EVERY === 0) {
+		logger.warn(
+			error,
+			`Prerender: could not record the readiness expectation for ${cacheKey} (${recordFailures} failure(s) on this node so far)`
+		);
+	}
+};
 
 const safeParse = (value) => {
 	try {

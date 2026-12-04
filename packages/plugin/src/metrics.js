@@ -333,11 +333,12 @@ export const METRICS = Object.freeze({
 				description:
 					'time_ms: HTTP status the render observed — a NUMBER at the emit site (for a redirect bail, ' +
 					'the FIRST hop’s 3xx). outcome: rendered | suppressed | auth-failure | transient | failed | ' +
-					'redirect | superseded — rendered = usable result, suppressed = genuine non-indexable verdict ' +
+					'redirect | superseded | held — rendered = usable result, suppressed = genuine non-indexable verdict ' +
 					'(target moves to its recheck cadence), auth-failure = 401/403 kept and retried, transient = ' +
 					'408/429/5xx kept and retried, failed = the render itself broke, redirect = the page moved or ' +
 					'bounced, superseded = the result was dropped whole because a newer fact outranks it (plugin ' +
-					'v0.97.0; see its detail). change_lag_ms: the route label, as route_serve.path (the matched ' +
+					'v0.97.0; see its detail), held = every device rendered but the store gate kept at least one ' +
+					'render from replacing its stored page (plugin v0.110.0; the URL renders again soon). change_lag_ms: the route label, as route_serve.path (the matched ' +
 					"route's path, else 'unrouted').",
 			},
 			type: {
@@ -369,6 +370,9 @@ export const METRICS = Object.freeze({
 					'unkeyable',
 					'newer-lease',
 					'changed-during-render',
+					'collapse',
+					'bytes',
+					'clause',
 				],
 				description:
 					'time_ms: candidate (was cached) | non-candidate (suppression verdict) | unknown (worker posted ' +
@@ -395,7 +399,7 @@ export const METRICS = Object.freeze({
 					'leased to another renderer — a result that outlived its lease; nothing stored, and the newer ' +
 					'lease is not released) / changed-during-render (its lease predates the row’s change mark, so ' +
 					'it may show the content from before the change; nothing stored, the row stays due and marked ' +
-					'and renders again at once).',
+					'and renders again at once); held: collapse / bytes / clause, what failed the store gate first.',
 			},
 		},
 	}),
@@ -502,7 +506,17 @@ export const METRICS = Object.freeze({
 		dimensions: {
 			path: {
 				name: 'series',
-				values: ['verdict', 'unmet', 'shortfall', 'rebaseline', 'satisfied_ms'],
+				values: [
+					'verdict',
+					'unmet',
+					'shortfall',
+					'rebaseline',
+					'satisfied_ms',
+					'held',
+					'would_hold',
+					'accepted',
+					'stood_aside',
+				],
 				description:
 					'verdict = counter of how the contract ended, EXACTLY ONE PER GOVERNED DEVICE VARIANT — a ' +
 					'two-device job emits two — so shares read as fractions of rendered devices (`render.time_ms`), ' +
@@ -510,19 +524,27 @@ export const METRICS = Object.freeze({
 					'shortfall = counter, one per observation that fell far below this URL\u2019s history. ' +
 					'rebaseline = counter, one per page (URL + device) whose expectation was re-learned after ' +
 					'repeated shortfalls — kept OUT of verdict so that series keeps summing to one per variant. ' +
-					'satisfied_ms = distribution of how long the contract took to first hold.',
+					'satisfied_ms = distribution of how long the contract took to first hold. ' +
+					'held / would_hold / accepted = counters from the store gate (render.storeGate, plugin v0.110.0), ' +
+					'one per device variant it judged: held = not stored, the stored page kept and the URL re-rendered ' +
+					'soon; would_hold = the same decision in report mode, stored anyway; accepted = a shape held over ' +
+					'acceptAfter renders and acceptAfterMs, stored as the page\u2019s new shape; stood_aside = a render ' +
+					'stored (and its history re-learned) because the criterion it failed is failing on most of its page ' +
+					'type\u2019s recent renders: a template change, logged once at error when it trips.',
 			},
 			method: {
 				name: 'contract',
 				description: 'The contract\u2019s configured name — i.e. the page type, as the config defines it.',
 			},
 			type: {
-				name: 'verdict (verdict) / clause (unmet) / observation (shortfall)',
-				values: ['satisfied', 'unsatisfied'],
+				name: 'verdict (verdict) / clause (unmet) / observation (shortfall) / reason (held, would_hold, accepted)',
+				values: ['satisfied', 'unsatisfied', 'collapse', 'bytes', 'clause'],
 				description:
 					'verdict: satisfied | unsatisfied. unmet/shortfall: the configured clause or observation ' +
-					'name, so the enumeration above applies to the verdict series only. Null on rebaseline ' +
-					'and satisfied_ms.',
+					'name. held/would_hold/accepted: what failed the gate first — collapse (an observation under ' +
+					'collapseBelow of the page\u2019s history), bytes (the page under bytesCollapseBelow of its last ' +
+					'stored size), clause (a clause named in storeGate.clauses unmet). Null on rebaseline and ' +
+					'satisfied_ms.',
 			},
 		},
 	}),
@@ -1143,6 +1165,10 @@ export const metrics = Object.freeze({
 	/** One observation that fell far below what this page last produced. */
 	renderReadinessShortfall: (contract, observation) =>
 		server.recordAnalytics(true, 'render_readiness', 'shortfall', contract, observation),
+
+	/** The store gate's decision on one variant it judged: held | would_hold | accepted | stood_aside, and why. */
+	renderStoreGate: (decision, contract, reason) =>
+		server.recordAnalytics(true, 'render_readiness', decision, contract ?? null, reason),
 
 	/** How long the contract took to first hold — what `timeoutMs` should be tuned from. */
 	renderReadinessMs: (ms, contract) => server.recordAnalytics(ms, 'render_readiness', 'satisfied_ms', contract, null),

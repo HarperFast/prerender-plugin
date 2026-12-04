@@ -1502,6 +1502,38 @@ raised substantially — the interval then only bounds what the probe cannot see
 content: reviews, image sets), and the render budget freed is what pays for the burst of
 re-renders a mass change triggers. Status and manual runs: `GET`/`POST /prerender_admin/change-probe`.
 
+### Never replacing a page with an incomplete render: the store gate
+
+A readiness contract that never holds costs a render time, not content: the rot valve or the deadline
+ends the wait and the fallback settle posts whatever the page holds. `render.storeGate` (v0.110.0) is
+what keeps that render from replacing the page already stored. It compares each rendered device with
+what that page (URL + device) last stored:
+
+- **an observation collapsed**: under `collapseBelow` (10%) of its last stored count, for counts of at
+  least `collapseMinExpected` (10). The 50% shortfall warning is unchanged; the band between is drift.
+- **the page shrank**: its decoded size under `bytesCollapseBelow` (20%) of the last stored render's.
+- **a gated clause was unmet** in the serialized DOM: `clauses`, e.g. `["hydrated"]`. Applies to a
+  first render too.
+
+| `mode`             | What happens to a render that fails                                                                                                                                                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `off`              | Stored, as before v0.110.0.                                                                                                                                                                                                                                                    |
+| `report` (default) | Stored. A warn line says `store gate would hold this render (...)`, and `render_readiness` counts `would_hold`.                                                                                                                                                                |
+| `hold`             | **Not stored.** The stored page stays servable through `page.swrTtl`, as for any failed render. The URL renders again on doubling leases (20m, 40m, 80m, ...), capped at its cadence. There is no strike, the change mark is kept, and the page's history is not learned from. |
+
+**Acceptance:** a shape that persists is accepted as the page's new shape. After `acceptAfter` (3)
+holds in a row over at least `acceptAfterMs` (12h), the next render that still fails is stored and the
+history re-learned from it.
+
+**A template change, not a bad render:** a criterion that fails on `standAsideShare` (50%) of a page
+type's last `standAsideWindow` (200) judged renders on a worker thread is stood aside. Renders that fail
+only on it are stored and their history re-learned. One error line names the contract and the
+criterion, `stood_aside` is counted, and it re-arms under 25%. A redesign therefore costs about one
+window of holds, not 12h per page. `standAsideShare: 0` holds through a known outage instead.
+
+**Rollout:** run `report` first and read `would_hold` against the fleet's normal day before switching
+to `hold`.
+
 ### Demand: the tracker, and what reads it
 
 `demand.*` (v0.95.0; default **off**) records which URLs the crawlers you name (`demand.bots`) actually

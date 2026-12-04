@@ -656,6 +656,15 @@ type RenderExpectation @table(database: "probe_state", replicate: false, expirat
 	# `rebaselineAfter` times the expectation is re-learned instead of alarmed. Once is a lost rail;
 	# three times in a row is the new shape of the page.
 	consecutiveShortfalls: Int
+	# The decoded size of the last STORED render, which the store gate (util/storeGate.js) compares the
+	# next render against. Written only while the gate is on; absent means no size history.
+	bytes: Long
+	# The store gate's hold streak: renders in a row it kept from replacing this page, and when the first
+	# of them was held (ms). Cleared by any render that stores. Acceptance reads both: a shape held
+	# `acceptAfter` times over `acceptAfterMs` is the page's new shape. The counts above are never
+	# learned from a held render.
+	holds: Int
+	heldSince: Long
 	updatedAt: Date
 }
 
