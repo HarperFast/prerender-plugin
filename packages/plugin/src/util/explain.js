@@ -107,7 +107,7 @@ export const explainCacheKey = (rawUrl, requestedDeviceType) => {
 			// Set when the classification came from a folded `excludePathPatterns` entry rather
 			// than a route the operator wrote — a different config key to go and change.
 			excludedByPattern: route && route.source === 'excludePathPatterns' ? route.path : null,
-			// A host outside the allowlist is rendered but force-marked non-indexable.
+			// A bot request for a host outside the allowlist is not served, and a page on one is never indexable.
 			domainAllowed,
 			domains: config.domains,
 		},

@@ -118,3 +118,17 @@ test('supports header-sourced device type in forwarded mode', () => {
 	assert.equal(res.deviceType, 'tablet');
 	assert.equal(res.url.href, 'https://www.example.com/catalog/x.jsp');
 });
+
+test('`domains` limits the hosts a forwarded request is served for; empty serves every host', () => {
+	const ingress = { mode: 'forwarded', deviceTypeSource: 'path', routes: ROUTES };
+	const resolve = (host) =>
+		resolveForwardedRequest(mockRequest('/desktop/catalog/x.jsp', { 'x-forwarded-host': host }))?.url.hostname;
+
+	applyOptions({ ingress, domains: ['www.example.com'] });
+	assert.equal(resolve('www.example.com'), 'www.example.com');
+	assert.equal(resolve('WWW.EXAMPLE.COM:443'), 'www.example.com');
+	assert.equal(resolve('m.example.com'), undefined);
+
+	applyOptions({ ingress, domains: [] });
+	assert.equal(resolve('m.example.com'), 'm.example.com');
+});

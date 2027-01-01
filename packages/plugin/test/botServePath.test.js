@@ -274,6 +274,26 @@ test('a proxied origin 301 reaches the crawler WITH its Location, absolute, reso
 	}
 });
 
+test('`domains` limits the hosts served, in both ingress modes', async () => {
+	const modes = [
+		[BASE_OPTIONS.ingress, () => request('/desktop/p/page')],
+		[{ mode: 'prefix' }, () => request(`/p/http://127.0.0.1:${origin.port}/page`)],
+	];
+	try {
+		for (const [ingress, build] of modes) {
+			applyOptions({ ...BASE_OPTIONS, ingress, domains: ['127.0.0.1'] });
+			const served = await handleBotRequest(build());
+			await drain(served.body);
+			assert.equal(served.status, 200);
+
+			applyOptions({ ...BASE_OPTIONS, ingress, domains: ['www.example.com'] });
+			assert.equal((await handleBotRequest(build())).status, 400);
+		}
+	} finally {
+		applyOptions(BASE_OPTIONS);
+	}
+});
+
 // ── The crawler's User-Agent on the proxy fetch ───────────────────────────────────────────────────
 
 const BINGBOT = 'Mozilla/5.0 (compatible; Bingbot/2.0; +http://www.bing.com/bingbot.htm)';

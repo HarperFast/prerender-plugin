@@ -82,8 +82,8 @@ const PROBE_TOKEN = 'HarperProbe/1.0';
 export const configSchema = group('Prerender plugin configuration.', {
 	domains: option(
 		[],
-		'Allowlist of hostnames considered indexable. Pages on other hosts are rendered but ' +
-			'never marked indexable/cached. Empty = allow all.\n\n' +
+		'Hostnames this deployment serves (lowercase, no port). Requests for other hosts are not served, and ' +
+			'pages on them are never marked indexable/cached. Empty = allow all.\n\n' +
 			'Also the hosts a SITEMAP fetch may send `origin.securityToken` to (and pin to ' +
 			'`origin.staging.ip`), beside the root sitemap\u2019s own host — re-decided on every redirect ' +
 			'hop. A child sitemap on another host of this deployment needs listing here; empty trusts only ' +
