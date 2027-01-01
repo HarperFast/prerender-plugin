@@ -96,8 +96,8 @@ const normalizeEscapes = (s, extra) =>
 	});
 
 export const canonicalizeUrl = (url, queryParams = config.cacheKey.queryParams) => {
-	const parsed = url instanceof URL ? new URL(url.href) : new URL(url);
-	parsed.hash = '';
+	// Read only from here on: the result is built by hand below, without the fragment.
+	const parsed = url instanceof URL ? url : new URL(url);
 
 	const rawQuery = parsed.search.startsWith('?') ? parsed.search.slice(1) : parsed.search;
 	let query = '';

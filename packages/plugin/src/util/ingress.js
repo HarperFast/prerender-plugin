@@ -14,6 +14,7 @@
  */
 
 import { config, getLogger } from '../config.js';
+import { isServedUrl } from './access.js';
 import { extractDeviceFromPath, sanitizeDeviceType } from './device_type.js';
 import { canonicalizeUrl } from './url.js';
 import { classifyPath, PRERENDER, UNCLASSIFIED } from './routeClass.js';
@@ -23,8 +24,30 @@ import { recordUnroutedPath } from './unrouted.js';
 // userinfo, scheme) being smuggled in via the forwarded-host header, which would
 // otherwise repoint the origin fetch at an attacker-chosen host.
 const HOST_PATTERN = /^[a-z0-9.-]+(:\d+)?$/i;
+const PROTO_PATTERN = /^https?$/i;
 
 const firstHeaderValue = (raw) => (raw ? raw.split(',')[0].trim() : '');
+
+// At most one line a minute per worker.
+const REFUSED_LOG_INTERVAL_MS = 60_000;
+let refusedLoggedAt = -Infinity;
+let refusedSinceLog = 0;
+
+/** `isServedUrl`, logging (rate-limited) the requests it turns away, so a host missing from `domains` shows. */
+export const admitTarget = (url) => {
+	if (isServedUrl(url)) return true;
+	refusedSinceLog++;
+	const now = Date.now();
+	if (now - refusedLoggedAt >= REFUSED_LOG_INTERVAL_MS) {
+		getLogger().warn?.(
+			`[prerender] skipped ${refusedSinceLog} bot request(s) for a host not in \`domains\`, last ` +
+				`${url.protocol}//${url.host.slice(0, 100)}`
+		);
+		refusedLoggedAt = now;
+		refusedSinceLog = 0;
+	}
+	return false;
+};
 
 /**
  * Resolve a forwarded request into its prerender target:
@@ -35,9 +58,9 @@ const firstHeaderValue = (raw) => (raw ? raw.split(',')[0].trim() : '');
  * is deliberately no separate `noCache` flag that could fall out of step with it. Only
  * `prerender` is cached and scheduled. `route` is the matched compiled entry, or null.
  *
- * Skipped (`null`) means: no device-type prefix in path mode, an unusable forwarded host, or
- * an unclassified path in HEADER mode. That last case is a mode asymmetry worth stating. In
- * path mode the device prefix already proves the CDN tagged this as bot traffic, so an
+ * Skipped (`null`) means: no device-type prefix in path mode, an unusable forwarded host or one not
+ * in `domains`, or an unclassified path in HEADER mode. That last case is a mode asymmetry worth
+ * stating. In path mode the device prefix already proves the CDN tagged this as bot traffic, so an
  * unclassified path is still a real bot request and gets proxied. In header mode a route
  * match is the only bot discriminator, so an unclassified path is indistinguishable from a
  * request to the plugin's own REST endpoints (`/render_queue`, `/queue_status`) and must fall
@@ -78,6 +101,10 @@ export const resolveForwardedRequest = (request) => {
 
 	const proto =
 		firstHeaderValue(request.headers.get(config.ingress.forwardedProtoHeader)) || config.ingress.defaultProtocol;
+	if (!PROTO_PATTERN.test(proto)) {
+		getLogger().warn?.(`[prerender] forwarded request to ${path} has invalid ${config.ingress.forwardedProtoHeader}`);
+		return null;
+	}
 
 	try {
 		// `cacheUrl` is the canonical URL-half of the cache key; the URL object (for the origin
@@ -85,13 +112,15 @@ export const resolveForwardedRequest = (request) => {
 		// the same bytes the key represents. For every non-prerender class the allowlist is
 		// `['*']`, so a proxied request reaches the origin with the query the visitor sent.
 		const cacheUrl = canonicalizeUrl(`${proto}://${host}${path}${search}`, queryParams);
+		const url = new URL(cacheUrl);
+		if (!admitTarget(url)) return null;
 
 		// Counted only once we know we are actually serving it — a request rejected for a bad
 		// forwarded host above is not a routing gap. Aggregated rather than logged per request;
 		// see util/unrouted.js for why.
 		if (routeClass !== PRERENDER) recordUnroutedPath(routeClass, path, 'cdn');
 
-		return { url: new URL(cacheUrl), cacheUrl, deviceType, route: entry, routeClass };
+		return { url, cacheUrl, deviceType, route: entry, routeClass };
 	} catch (e) {
 		// `e?.message ?? String(e)` rather than `e.message`: anything can be thrown, and a
 		// non-Error rejection must not turn a skipped request into a TypeError in the logger.

@@ -5,7 +5,7 @@ import { isPrerenderCandidate } from '../util/indexSignals.js';
 import { canonicalizeUrl } from '../util/url.js';
 import { config } from '../config.js';
 import { sanitizeDeviceType } from '../util/device_type.js';
-import { resolveForwardedRequest } from '../util/ingress.js';
+import { admitTarget, resolveForwardedRequest } from '../util/ingress.js';
 import {
 	classifyPath,
 	isForwardedMode,
@@ -270,7 +270,8 @@ export function recordServeOutcome(resource, request, info, deviceType) {
 // Resolve the request into { url, cacheUrl, deviceType, routeClass, route }, dispatching on
 // ingress mode. In 'forwarded' mode isBotRequest already resolved + stashed the target; the
 // fallback resolve guards against direct calls. Returns null when a forwarded request
-// can't be resolved (e.g. an unusable forwarded host) => the caller 400s.
+// can't be resolved (e.g. an unusable forwarded host), or the host is not in `domains` => the
+// caller 400s.
 function resolveBotTarget(request) {
 	if (isForwardedMode()) {
 		const target = request._prerenderTarget ?? resolveForwardedRequest(request);
@@ -289,9 +290,11 @@ function resolveBotTarget(request) {
 	// this mode — but the allowlist stays the global `url.queryParams`, so the key is
 	// unchanged. canonicalizeUrl has already proved the URL parses by the time we classify.
 	const cacheUrl = canonicalizeUrl(request.url.slice(config.ingress.botPathPrefix.length), config.cacheKey.queryParams);
-	const { routeClass, entry } = classifyPath(URL.parse(cacheUrl)?.pathname ?? '/');
+	const url = URL.parse(cacheUrl);
+	if (!url || !admitTarget(url)) return null;
+	const { routeClass, entry } = classifyPath(url.pathname);
 	return {
-		url: new URL(cacheUrl),
+		url,
 		cacheUrl,
 		deviceType: sanitizeDeviceType(request.headers.get(config.ingress.deviceTypeHeader)),
 		routeClass,

@@ -301,6 +301,16 @@ const enforceSchemaConstraints = (fresh, fallback = null) => {
 	walk(configSchema, '');
 };
 
+/** Each entry as the hostname a parsed URL carries. One that isn't a hostname is kept, matches nothing, and is warned about. */
+const normalizeDomains = (domains) =>
+	domains.map((entry) => {
+		const text = String(entry).trim();
+		const host = URL.parse(text.includes('://') ? text : `https://${text}`)?.hostname.replace(/\.$/, '');
+		if (host && !host.includes('*')) return host;
+		warn(`[prerender] prerender.domains: '${text}' is not a hostname, so it matches nothing`);
+		return text;
+	});
+
 // Listeners notified after every applyOptions with (config, previous). Background
 // timers use this to re-arm when the interval/gate they run on changes, which is what
 // makes those options genuinely live instead of boot-captured.
@@ -526,6 +536,8 @@ export const resolveConfig = (options, overrides) => {
 			mergeInto(fresh, nested, 'prerender', 'a stored override');
 			enforceSchemaConstraints(fresh, fileLayer);
 		}
+
+		fresh.domains = normalizeDomains(fresh.domains);
 
 		// After the merge, so an env-sourced secret still wins over a literal in either layer.
 		resolveSecretsFromEnv(fresh);

@@ -3,6 +3,7 @@ import { metrics } from '../metrics.js';
 import { isIP } from 'node:net';
 import { Agent } from 'undici';
 import { config } from '../config.js';
+import { isServedUrl } from './access.js';
 
 /**
  * The staging IP to connect to for this origin fetch, or undefined for a normal fetch.
@@ -204,10 +205,14 @@ const originUserAgent = (downstream, deviceType) => {
 	return config.origin.userAgents[deviceType] ?? config.origin.userAgents.desktop;
 };
 
-export const resolveUpstreamHeaders = (downstream, deviceType, { stripValidators = false, userAgent } = {}) => {
+export const resolveUpstreamHeaders = (
+	downstream,
+	deviceType,
+	{ stripValidators = false, userAgent, withToken = true } = {}
+) => {
 	const upstream = {
 		'user-agent': userAgent ?? originUserAgent(downstream, deviceType),
-		[config.origin.securityToken.header]: config.origin.securityToken.value,
+		...(withToken ? { [config.origin.securityToken.header]: config.origin.securityToken.value } : {}),
 		// Request gzip (not brotli) from the origin. On a cache miss this response is relayed
 		// to the CDN edge for its alternate-response swap, and the edge cannot apply its outgoing
 		// transform to a brotli-encoded alternate response. gzip is transform-safe; the edge
@@ -401,7 +406,11 @@ export const fetchOriginResource = async (request) => {
 			origin: urlObj.origin,
 			path: urlObj.pathname + urlObj.search,
 			method,
-			headers: resolveUpstreamHeaders(headers, deviceType, { stripValidators, userAgent }),
+			headers: resolveUpstreamHeaders(headers, deviceType, {
+				stripValidators,
+				userAgent,
+				withToken: isServedUrl(urlObj),
+			}),
 			body,
 		});
 	} catch (e) {
