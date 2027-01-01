@@ -511,3 +511,20 @@ test('render.negative ships off and dry, keeps 404/410, and render.suppression.g
 	assert.equal(r.enabled, true);
 	assert.equal(r.dryRun, true);
 });
+
+test('`domains` entries are read as hostnames, however they are written', () => {
+	applyOptions({
+		domains: ['WWW.Example.com', ' a.example.com ', 'b.example.com:443', 'https://c.example.com/', 'd.example.com.'],
+	});
+	assert.deepEqual(config.domains, [
+		'www.example.com',
+		'a.example.com',
+		'b.example.com',
+		'c.example.com',
+		'd.example.com',
+	]);
+	// Kept rather than dropped: an empty list would mean every host.
+	applyOptions({ domains: ['*.example.com'] });
+	assert.deepEqual(config.domains, ['*.example.com']);
+	applyOptions({});
+});

@@ -99,6 +99,7 @@ import {
 	inspectSamplers,
 	isSamplerName,
 } from '../util/samplingSpec.js';
+import { isSuperUser } from '../util/access.js';
 import { redactConfig, describeSecret } from '../util/redact.js';
 import { explainCacheKey } from '../util/explain.js';
 import { entitiesOn, entityOf, readEntity } from '../util/entity.js';
@@ -330,8 +331,6 @@ async function readSitemapRow(url) {
 	if (row) sitemapRowCache = { url, stamp, row };
 	return row;
 }
-
-const isSuperUser = (user) => !!user?.role?.permission?.super_user;
 
 const usernameOf = (user) => user?.username ?? user?.getId?.() ?? null;
 

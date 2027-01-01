@@ -7,6 +7,7 @@ import {
 	configuredStagingIp,
 	dispatcherFor,
 	drainOrDestroy,
+	fetchOriginResource,
 	releaseOriginBody,
 	resolveUpstreamHeaders,
 	sanitizeOriginResponseHeaders,
@@ -473,4 +474,31 @@ test('a cap outside the schema bounds is rejected back to the default', () => {
 	applyOptions({ origin: { maxResponseHeaderBytes: 1024 * 1024 } });
 	assert.equal(config.origin.maxResponseHeaderBytes, 1024 * 1024);
 	applyOptions({});
+});
+
+test('an origin fetch for a host in `domains` carries the security token', async () => {
+	globalThis.server ??= { recordAnalytics() {} };
+	let token;
+	const origin = http.createServer((req, res) => {
+		token = req.headers['x-harper-renderer-bypass'];
+		res.end('ok');
+	});
+	await new Promise((resolve) => origin.listen(0, '127.0.0.1', resolve));
+	try {
+		for (const domains of [['127.0.0.1'], []]) {
+			token = undefined;
+			applyOptions({ domains, origin: { securityToken: { value: 'the-secret' } } });
+			const resource = await fetchOriginResource({
+				url: `http://127.0.0.1:${origin.address().port}/x`,
+				deviceType: 'desktop',
+				headers: { get: () => null, asObject: {} },
+			});
+			await releaseOriginBody(resource);
+			assert.equal(token, 'the-secret');
+		}
+	} finally {
+		applyOptions({});
+		origin.closeAllConnections();
+		origin.close();
+	}
 });

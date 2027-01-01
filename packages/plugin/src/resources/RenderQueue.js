@@ -1,3 +1,4 @@
+import { isRenderWorker, isSuperUser, RENDER_WORKER_ROLE } from '../util/access.js';
 import { getMutex } from '../util/coordination.js';
 import { config, onConfigApplied } from '../config.js';
 import { currentMinuteMs, dateColumnMs, numberOf } from '../util/time.js';
@@ -53,6 +54,22 @@ const notLoadedYet = () =>
 		status: 503,
 		headers: { 'content-type': 'application/json; charset=utf-8', 'retry-after': '2' },
 	});
+
+// Actions for an operator rather than the render fleet.
+const OPERATOR_ACTIONS = new Set(['pause', 'resume']);
+
+/** Null when `user` may call `action`, otherwise the response to send. */
+const denyQueueAction = (action, user) => {
+	const operatorOnly = OPERATOR_ACTIONS.has(action);
+	if (operatorOnly ? isSuperUser(user) : isRenderWorker(user)) return null;
+	const [status, error] = !user
+		? [401, 'Authentication required']
+		: [403, operatorOnly ? 'This action needs a super_user' : `This action needs the ${RENDER_WORKER_ROLE} role`];
+	return new Response(JSON.stringify({ error }), {
+		status,
+		headers: { 'content-type': 'application/json; charset=utf-8' },
+	});
+};
 
 // Browsers ≥ v1.16.0 post `outcome` — the single field result handling keys on: 'rendered'
 // (content present; a rendered-through client-side redirect is still a rendered page),
@@ -1787,11 +1804,10 @@ export class RenderQueue extends Resource {
 
 	async post(target, data) {
 		const ctx = this.getContext();
+		const denied = denyQueueAction(target.id, ctx?.user);
+		if (denied) return denied;
 		switch (target.id) {
-			// Deliberately node-scoped: this resource sets `loadAsInstance = false`, which
-			// skips Harper's allow* permission checks (see Resource.ts), so it must not be
-			// able to pause the whole cluster. Cluster-scoped control lives on the
-			// super-user-gated admin resource.
+			// Node-scoped. Cluster-scoped control lives on the admin resource.
 			case 'pause':
 				return RenderQueue.pause({ updatedBy: ctx?.user?.username ?? 'render_queue-api' });
 			case 'resume':

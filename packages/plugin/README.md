@@ -35,7 +35,7 @@ rest: true # required for the @export-ed table REST endpoints
   files: '/'
 
   # --- options (all optional; defaults shown) ---
-  domains: [] # indexable-host allowlist; empty = allow all hosts
+  domains: [] # hosts this deployment serves; empty = allow all hosts
 
   ingress: # how incoming bot requests are parsed (see "Ingress modes" below)
     mode: prefix # 'prefix' (native /p/<absolute-url>) or 'forwarded' (reverse proxy/CDN)
@@ -808,8 +808,8 @@ ready-set sweep, the index claim scan, the `reset-claim-floor` queue action, and
 | Method & path                                | Purpose                                                             |
 | -------------------------------------------- | ------------------------------------------------------------------- |
 | `GET /p/<absolute-url>`                      | Serve prerendered/cached HTML for a bot (cache hit or origin fetch) |
-| `POST /render_queue/pause`                   | Pause **this node's** queue                                         |
-| `POST /render_queue/resume`                  | Clear this node's pause override                                    |
+| `POST /render_queue/pause`                   | Pause **this node's** queue (`super_user`)                          |
+| `POST /render_queue/resume`                  | Clear this node's pause override (`super_user`)                     |
 | `POST /render_queue/claim`                   | Claim due render jobs (`{ "limit": N }`) — one job per URL          |
 | `POST /render_queue/job_result`              | Submit a render result (binary; `x-metadata-size` header)           |
 | `GET/PUT/DELETE /RenderTarget/...`           | Manage render targets                                               |
@@ -820,6 +820,25 @@ ready-set sweep, the index claim scan, the `reset-claim-floor` queue action, and
 | `GET /queue_control`                         | Read the desired pause state (**intent**)                           |
 | `GET /prerender_admin`                       | Management API — see below (UI: @harperfast/prerender-console)      |
 | `GET /prerender_admin/metrics`               | The metric catalog — see [METRICS.md](METRICS.md)                   |
+
+`claim` and `job_result` take a user in the `render_worker` role, or a `super_user`. The role needs one
+table permission, for the fleet's MQTT subscription to queue status. Create it once per cluster with
+Harper's operations API:
+
+```json
+{
+	"operation": "add_role",
+	"role": "render_worker",
+	"permission": {
+		"super_user": false,
+		"render_service": {
+			"tables": {
+				"QueueStatus": { "read": true, "insert": false, "update": false, "delete": false, "attribute_permissions": [] }
+			}
+		}
+	}
+}
+```
 
 ## Management API (`/prerender_admin`)
 
@@ -1248,10 +1267,8 @@ cost: `queued` when it holds due rows, `empty` when it holds none, `unready` whi
 claims. Due rows that are all in flight still report `queued`, never `empty` — reporting `empty` there
 would tell the whole fleet to go idle while a large backlog is being rendered.
 
-`POST /render_queue/pause` stays deliberately node-scoped: that endpoint sets
-`loadAsInstance = false` and therefore enforces no authentication of its own, so it must not
-be able to stop the whole fleet. Cluster-scoped control is only reachable through the
-super-user-gated admin route.
+`POST /render_queue/pause` is node-scoped and needs a `super_user`, like the admin route that
+controls the whole cluster.
 
 ### Editable configuration: the override layer
 
