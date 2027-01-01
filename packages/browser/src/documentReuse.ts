@@ -161,6 +161,17 @@ export class JobDocumentCache {
 	prefetch: Promise<CapturedDocument | null> | null = null;
 	/** Cancels a prefetch still in flight — a job dropped at shutdown, or one whose lease ran out. */
 	prefetchAbort: AbortController | null = null;
+	/**
+	 * How long the prefetch that produced the document took, ms: the origin's time for the document of every
+	 * device in `prefetchedBy`, whose navigations were answered without asking it (OriginBackoff.ts).
+	 */
+	prefetchMs: number | null = null;
+	/**
+	 * What the origin's answer for the job's document said about it (OriginBackoff.ts), once the variant that
+	 * fetched it has been judged: a device answered with this document carries the same verdict. Only a 200
+	 * is ever reused, so only `answered` or `slow`.
+	 */
+	documentVerdict: 'answered' | 'slow' | null = null;
 	/** Devices whose navigation was answered from ANOTHER device's document. */
 	reusedBy: string[] = [];
 	/** Devices whose navigation was answered from the prefetched document. */
